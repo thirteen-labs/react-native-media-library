@@ -2,7 +2,7 @@
 
 **Universal high-performance media indexing library for Android and iOS.**
 
-A pure React Native native module that provides fast, production-grade access to media and indexed documents on Android (via MediaStore) and iOS (via Photos Framework) — no recursive filesystem scanning.
+A pure React Native native module that provides fast, production-grade access to media and indexed documents on Android (via MediaStore) and iOS (via Photos Framework, plus the app's Documents folder for documents) — no recursive filesystem scanning of the media library.
 
 <div align="center">
 
@@ -127,12 +127,12 @@ No entire library is loaded into memory. Each row is mapped and collected increm
 
 - **Cross-platform** — Android (MediaStore) and iOS (Photos Framework) with a unified API
 - **Blazing fast** — queries the native media database directly, no recursive directory scans
-- **All media types** — audio, video, images, and documents (Android only; PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, EPUB, RTF, CSV, JSON, XML, ZIP, RAR, 7Z)
+- **All media types** — audio, video, images, and documents (PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, EPUB, RTF, CSV, JSON, XML, ZIP, RAR, 7Z). On iOS, documents are the supported files in the app's Documents folder.
 - **Rich metadata** — duration, resolution, bitrate, EXIF, GPS, album art, and more
 - **Sorted & filtered queries** — sort by name, date, size, duration, artist, etc. Filter by MIME, extension, folder, date range, size range, and more
 - **Full-text search** — prefix, partial, case-insensitive, multi-keyword, unicode-aware
 - **Pagination** — limit/offset and cursor-based pagination on every API
-- **Real-time change observation** — `ContentObserver` (Android) / `PHPhotoLibraryChangeObserver` (iOS) fires events when files are added, removed, or modified
+- **Real-time change observation** — `ContentObserver` (Android) / `PHPhotoLibraryChangeObserver` plus a Documents folder watcher (iOS) fires events when files are added, removed, or modified
 - **Permissions-aware** — scoped `READ_MEDIA_*` permissions on Android 13+, `PHPhotoLibrary` authorization on iOS, automatic fallback
 - **LRU caching** — optional in-memory cache with configurable TTL, auto-invalidated on changes
 - **Fully typed** — complete TypeScript definitions with a strongly typed native module spec (concrete return types, no `any`)
@@ -211,7 +211,7 @@ npm install @obsidian_north/react-native-mediastore
 | Android 12 | 32 | `READ_EXTERNAL_STORAGE` |
 | Android 11 | 30–31 | `READ_EXTERNAL_STORAGE` |
 | Android 10 | 29 | `READ_EXTERNAL_STORAGE` |
-| Android 5–9 | 21–28 | `READ_EXTERNAL_STORAGE` |
+| Android 7–9 | 24–28 | `READ_EXTERNAL_STORAGE` |
 
 Call `requestPermissions()` before querying media on first launch.
 
@@ -233,7 +233,7 @@ Call `requestPermissions()` before querying media on first launch.
 | Audio (music) | ✅ | ❌ | ⚠️ |
 | Video | ✅ | ❌ | ⚠️ |
 | Images | ✅ | ❌ | ⚠️ |
-| Documents | ✅ (Android) | ❌ | ⚠️ |
+| Documents | ✅ (iOS: app Documents folder) | ❌ | ⚠️ |
 | Rich metadata | ✅ | ❌ | ❌ |
 | Album art | ✅ | ❌ | ❌ |
 | EXIF/GPS | ✅ | ❌ | ❌ |
@@ -310,20 +310,20 @@ function MediaWatcher() {
 | `getAudio(sort?, filter?, pagination?)` | `AudioItem[]` | Fetch audio tracks |
 | `getVideos(sort?, filter?, pagination?)` | `VideoItem[]` | Fetch video files |
 | `getImages(sort?, filter?, pagination?)` | `ImageItem[]` | Fetch images |
-| `getDocuments(sort?, filter?, pagination?)` | `DocumentItem[]` | Fetch documents (Android only) |
+| `getDocuments(sort?, filter?, pagination?)` | `DocumentItem[]` | Fetch documents. Android: MediaStore. iOS: supported files in the app's Documents folder |
 | `getAlbums(sort?, filter?, pagination?)` | `Album[]` | Fetch audio albums |
 | `getArtists(sort?, pagination?)` | `Artist[]` | Fetch artists |
 | `getGenres(sort?, pagination?)` | `Genre[]` | Fetch genres |
-| `getPlaylists(sort?, pagination?)` | `Playlist[]` | Fetch playlists |
-| `getFolders(sort?, filter?, pagination?)` | `Folder[]` | Aggregate files by folder (Android only) |
+| `getPlaylists(sort?, pagination?)` | `Playlist[]` | Fetch playlists. Android: MediaStore playlists. iOS: returns `[]` (Photos has no playlist store) |
+| `getFolders(sort?, filter?, pagination?)` | `Folder[]` | Aggregate files by folder. Android: all indexed files. iOS: the app's Documents files |
 
 ### Search & Lookup
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `search(options)` | `SearchResult` | Full-text search across media types |
+| `search(options)` | `SearchResult` | Full-text search across media types (audio, video, images, documents) |
 | `getById(mediaType, id)` | `AudioItem \| VideoItem \| ImageItem \| DocumentItem \| null` | Lookup by database ID |
-| `getByUri(uri)` | `AudioItem \| VideoItem \| ImageItem \| DocumentItem \| null` | Lookup by content URI |
+| `getByUri(uri)` | `AudioItem \| VideoItem \| ImageItem \| DocumentItem \| null` | Lookup by content URI (Android). iOS: `PHAsset` local identifier, app Documents file path, or `file://` URI |
 
 ### Utility Queries
 
@@ -332,12 +332,12 @@ function MediaWatcher() {
 | `getRecent(mediaType?, limit?)` | `(AudioItem \| VideoItem \| ImageItem \| DocumentItem)[]` | Most recently added items |
 | `getFavorites(mediaType?, sort?, pagination?)` | `(AudioItem \| VideoItem \| ImageItem \| DocumentItem)[]` | Starred/favorited items |
 | `getLargestFiles(mediaType?, limit?)` | `(AudioItem \| VideoItem \| ImageItem \| DocumentItem)[]` | Largest files by size |
-| `getDuplicates(mediaType?)` | `DuplicateItem[]` | Detect duplicate files (Android only) |
+| `getDuplicates(mediaType?)` | `DuplicateItem[]` | Detect duplicate files by size and MD5 hash (Android and iOS; audio, video, images) |
 | `getStatistics()` | `MediaStoreStatistics` | Aggregate counts and sizes |
 | `getLibrary(sort?, filter?, pagination?)` | `LibraryResult` | Audio, video, images, docs in one call (batched in JS) |
-| `getLibraryQuery(options?)` | `LibraryQueryResult` | Improved batch query with per-type pagination and statistics |
+| `getLibraryQuery(options?)` | `LibraryQueryResult` | Improved batch query with per-type pagination and statistics (totals cover the returned items) |
 | `getFolderStatistics(folderPath?)` | `FolderStatistics[]` | Size histograms and type breakdowns per folder |
-| `refreshIncremental(lastTimestamp?)` | `IncrementalChanges` | Delta-only refresh tracking changes since timestamp |
+| `refreshIncremental(lastTimestamp?)` | `IncrementalChanges` | Delta-only refresh tracking changes since timestamp (iOS returns counts only) |
 | `getLastRefreshTimestamp()` | `number` | Get last refresh timestamp |
 
 ### Plugin System
@@ -354,9 +354,9 @@ function MediaWatcher() {
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `getMetadata(uri, options?)` | `MetadataResult` | Deep metadata with level control (`basic`/`standard`/`full`) |
-| `getDetailedMetadata(mediaType, id)` | `MetadataResult` | Deep metadata for a media item by type + database ID |
-| `getDetailedMetadataByUri(uri)` | `MetadataResult` | Deep metadata for a media item by content URI or file path |
+| `getMetadata(uri, options?)` | `MetadataResult` | Deep metadata with level control (`basic`/`standard`/`full`/`raw`) |
+| `getDetailedMetadata(mediaType, id)` | `DetailedMetadata \| null` | Deep metadata for a media item by type + database ID |
+| `getDetailedMetadataByUri(uri)` | `DetailedMetadata \| null` | Deep metadata for a media item by content URI or file path |
 | `inspectMetadata(uri)` | `MetadataInspectionResult` | Diagnostics: sources used, per-field provenance, warnings |
 
 ```typescript
@@ -379,7 +379,7 @@ console.log(inspection.sources.mediaMetadataRetriever); // true
 console.log(inspection.fields.sampleRate.source);    // "retriever"
 ```
 
-The `MetadataResult` returned by all metadata methods includes:
+`getDetailedMetadata()` and `getDetailedMetadataByUri()` return the `DetailedMetadata` object directly, or `null` when the item is not found. `getMetadata()` returns a `MetadataResult` wrapper that includes:
 
 ```typescript
 {
@@ -495,8 +495,8 @@ interface MetadataInspectionResult {
 | `getAlbumArtwork(albumId)` | `string \| null` | Album art content URI |
 | `getArtworkUri(albumId)` | `ArtworkUriResult` | Album artwork content URI via metadata service |
 | `getArtworkBytes(albumId)` | `ArtworkBytesResult` | Album artwork as cached file with size |
-| `getVideoThumbnail(videoId, width?, height?)` | `string \| null` | Video thumbnail URI |
-| `getImageThumbnail(imageId, width?, height?)` | `string \| null` | Image thumbnail URI |
+| `getVideoThumbnail(videoId, width?, height?)` | `string \| null` | Video poster frame: writes a JPEG to the app cache and returns its `file://` URI (takes a media ID, not a path) |
+| `getImageThumbnail(imageId, width?, height?)` | `string \| null` | Image thumbnail: writes a JPEG to the app cache and returns its `file://` URI (takes a media ID, not a path) |
 
 ### Unified Audio Metadata & Artwork Engine (vNext)
 
@@ -516,7 +516,7 @@ while your audio engine owns **"how should I play it?"** (preamp, EQ, DSP).
 ```typescript
 import {
   getAudioMetadata, getAudioMetadataBatch, extractArtwork,
-  saveArtwork, getCapabilities, resolveReplayGainDb,
+  saveArtwork,   getCapabilities, getPlaybackGainDb, resolveReplayGainDb,
 } from "@obsidian_north/react-native-mediastore";
 
 const metadata = await getAudioMetadata(uri);
@@ -524,8 +524,9 @@ console.log(metadata?.replayGain);
 // { trackGain: -5.42, albumGain: -6.18, trackPeak: 0.98, albumPeak: 0.99, source: "r128" }
 
 // Playback: caller picks track/album — never silently mixed
-const gain = resolveReplayGainDb(metadata?.replayGain, "track", preampDb);
-const finalGain = gain + preampDb; // or: await getPlaybackGainDb(uri, "track", preampDb)
+// resolveReplayGainDb applies the preamp once. Do not add preampDb again.
+const finalGain = resolveReplayGainDb(metadata?.replayGain, "track", preampDb);
+// Same value from the native layer: await getPlaybackGainDb(uri, "track", preampDb)
 
 // Library scan: one native call instead of N
 const tracks = await getAudioMetadataBatch(files);
@@ -690,13 +691,21 @@ interface Folder {
 
 iOS uses Apple's Photos Framework (`PHAsset`) for media indexing:
 
-- **Audio, video, image** queries with metadata via `PHAsset` properties
-- **Album, artist, genre, playlist** aggregation via `PHAssetCollection`
-- **Search** with `CONTAINS[cd]` matching (case/diacritic-insensitive)
-- **Thumbnail generation** via `PHImageManager.requestImage()`
-- **Real-time changes** via `PHPhotoLibraryChangeObserver`
-- **Documents** return an empty array (no Photos Framework equivalent)
-- **Folders** return an empty array (no equivalent aggregation)
+- **Audio, video, image** queries with metadata via `PHAsset` properties. Audio tags (title, artist, album, genre, track/disc number, year, composer, bitrate, sample rate, channels) are read from the file when a URL is available.
+- **Album, artist, genre** aggregation via `PHAssetCollection` + audio tags. `getPlaylists()` returns `[]` because Photos has no playlist store.
+- **Search** matches title, file name, and display name (case/diacritic-insensitive). It covers audio, video, images, and documents. `sort`, `filter`, and `pagination` options are applied on iOS.
+- **Filters and sorting** apply to `getAudio`, `getVideos`, `getImages`, `getDocuments`, `getFolders`, and `search` on iOS. Supported filters: `mimeTypes`, `extensions`, `folder`, `album`, `artist`, `minDuration`/`maxDuration`, `minSize`/`maxSize`, `minResolution`/`maxResolution`, `startDate`/`endDate`, `favoritesOnly`.
+- **Thumbnail generation** via `PHImageManager.requestImage()`: writes a JPEG to the temp folder and returns its `file://` URI
+- **Real-time changes** via `PHPhotoLibraryChangeObserver` for Photos media. The app's Documents folder is watched by a 2-second poll (and on app foreground); it emits `onMediaChange` events with `mediaType: "document"`. Document adds or edits can arrive up to 2 seconds late.
+- **Background work and caching**: iOS bridge methods run on a background queue. The Documents scan is cached and refreshed on file operations, `refresh()`, and watcher changes. Audio tag metadata is cached per asset until the asset is modified.
+- **Documents** come from the app's Documents folder (subfolders included). The supported extensions are the same as on Android: PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, EPUB, RTF, CSV, JSON, XML, MD, HTML, ODT/ODS/ODP/ODG, TAR, GZ, BZ2, XZ, ZST, PAGES, NUMBERS, KEY, ZIP, RAR, 7Z. iOS has no system-wide document index, so files outside the app's Documents folder are not returned.
+- **Folders** group the app's Documents files by `relativePath`, with the same `Folder` shape as Android. Photos media has no filesystem folders, so Photos items do not appear in `getFolders()` on iOS.
+- **Folder statistics** (`getFolderStatistics()`) group the app's Documents files into folders with the same histogram and media type breakdown shape as Android.
+- **`relativePath`** is `""` on iOS media items. For iOS documents it is the subfolder path inside the app's Documents folder (for example, `"Reports/"`), or `""` for files in the root.
+- **Item `uri`** on iOS media items is the original file name, not a playable path. `getByUri()` accepts a `PHAsset` local identifier for media items. iOS document `uri` is a `file://` URL.
+- **Document lookup**: `getById("document", id)` accepts the document path or `file://` URI. `getByUri(uri)` accepts the document path or `file://` URI. `getDetailedMetadata("document", id)` accepts the same values.
+- **Incremental refresh** (`refreshIncremental()`): returns `added`, `modified`, `removed`, and `timestamp` counts only. It covers Photos media and the app's Documents folder. `removed` counts tracked Photos assets and Documents files that are gone.
+- **Duplicates** (`getDuplicates()`): groups audio, video, and image files by size and compares MD5 hashes. Media items whose file URL cannot be resolved are skipped. Documents are not included (same as Android).
 
 ---
 
@@ -952,6 +961,8 @@ async function syncLibrary() {
 }
 ```
 
+On iOS, `refreshIncremental()` returns counts only. It covers Photos media and the app's Documents folder. `removed` counts tracked Photos assets and Documents files that are gone. It does not return item lists. To get the changed items on iOS, run a full query.
+
 ### Plugin System
 
 ```typescript
@@ -1021,6 +1032,11 @@ interface AudioItem {
   channels: number | null; encoding: string | null;
   mimeType: string; fileExtension: string; relativePath: string;
   displayName: string; contentUri: string;
+  // Optional catalog columns (Android).
+  writer?: string | null; isMusic?: boolean; isPodcast?: boolean;
+  isRingtone?: boolean; isAlarm?: boolean; isNotification?: boolean;
+  cdTrackNumber?: number | null; numTracks?: number | null;
+  customMetadata?: Record<string, unknown>;
 }
 ```
 
@@ -1033,6 +1049,10 @@ interface VideoItem {
   rotation: number; size: number; mimeType: string;
   relativePath: string; displayName: string; dateAdded: number;
   dateModified: number; resolution: string; orientation: number;
+  colorStandard?: string | null; colorTransfer?: string | null;
+  videoCodec?: string | null; bucketId?: string | null;
+  bucketDisplayName?: string | null; dateTaken?: number | null;
+  customMetadata?: Record<string, unknown>;
 }
 ```
 
@@ -1046,6 +1066,8 @@ interface ImageItem {
   gpsLatitude: number | null; gpsLongitude: number | null;
   mimeType: string; size: number; relativePath: string;
   displayName: string; dateAdded: number; dateModified: number;
+  bucketId?: string | null; bucketDisplayName?: string | null;
+  description?: string | null; customMetadata?: Record<string, unknown>;
 }
 ```
 
@@ -1056,6 +1078,8 @@ interface DocumentItem {
   id: string; uri: string; name: string; size: number;
   mimeType: string; extension: string; relativePath: string;
   dateAdded: number; dateModified: number;
+  title?: string | null; isFavorite?: boolean;
+  customMetadata?: Record<string, unknown>;
 }
 ```
 
@@ -1141,8 +1165,9 @@ interface MediaStoreStatistics {
 
 ```typescript
 interface DuplicateItem {
-  fileHash: string; count: number;
-  items: AudioItem[]; totalSize: number;
+  fileHash: string; count: number; totalSize: number;
+  // Not filled by Android or iOS at runtime; keep optional.
+  items?: (AudioItem | VideoItem | ImageItem | DocumentItem)[];
 }
 ```
 
@@ -1280,6 +1305,8 @@ interface LibraryQueryOptions {
 interface LibraryQueryResult {
   audio: AudioItem[]; videos: VideoItem[];
   images: ImageItem[]; documents: DocumentItem[];
+  // Totals and perTypeStatistics cover the items returned by this call,
+  // so they follow typePagination / pagination limits.
   totalCount: number; totalSize: number;
   perTypeStatistics?: LibraryPerTypeStatistics;
   queryTime: number;
@@ -1415,34 +1442,6 @@ const musicDir = await readDirectoryRecursive('/storage/emulated/0/Music');
 
 ## FAQ
 
-**Q: Can I delete files?**
-**A:** Yes! Use `deleteFile(filePath)` — the module now supports file deletion on both Android and iOS.
-
-**Q: Can I rename files?**
-**A:** Yes! Use `renameFile(oldPath, newPath)` — the module now supports file renaming on both Android and iOS.
-
-**Q: Can I create new files?**
-**A:** Yes! Use `createFile(filePath)` — creates an empty file.
-
-**Q: Can I read/write file contents?**
-**A:** Yes! Use `readFileContents(filePath)` to read as string, and `writeFileContents(filePath, data)` to write data.
-
-**Q: Can I list directory contents?**
-**A:** Yes! Use `readDirectory(dirPath)` for immediate children, or `readDirectoryRecursive(dirPath)` for recursive listing.
-
-**Q: Can I get file size and statistics?**
-**A:** Yes! Use `fileSize(filePath)` for individual file size, or `getDirectoryStatistics(dirPath)` for folder-level statistics (file count, total size, histogram).
-
-**Q: Can I detect MIME types from files?**
-**A:** Yes! Use `getMimeType(filePath)` to auto-detect MIME types from file extensions.
-
-**Q: Can I get file extensions?**
-**A:** Yes! Use `getFileExtension(filePath)` to get the file extension.
-
----
-
-## FAQ
-
 **Q: Does it work in Expo Go?**
 **A:** No. Requires native module support (Expo Dev Build or bare React Native).
 
@@ -1478,6 +1477,28 @@ const musicDir = await readDirectoryRecursive('/storage/emulated/0/Music');
 
 ---
 
+## AI Integration (RouterPlus)
+
+Server-side AI calls go through the RouterPlus gateway at `https://api.routerplus.com/v1`. The helper in `scripts/routerplus.js` reads the API key from `ROUTERPLUS_API_KEY` and sends `max_tokens` on every request. Do not import it from the React Native app: keep the key on a server or a local script.
+
+RouterPlus has no free credit. Before the first test call, add at least $25 at https://app.routerplus.com/console/billing. RouterPlus matches your first $100. The helper never pays for you.
+
+Setup:
+
+1. Create a key at https://app.routerplus.com/console/keys.
+2. Copy `.env.example` to `.env` (git-ignored) and set `ROUTERPLUS_API_KEY`, or set `ROUTERPLUS_API_KEY` in your environment.
+3. Run the helper and confirm that you added credit:
+
+```bash
+npm run routerplus -- "Reply with OK"
+```
+
+Optional environment variables: `ROUTERPLUS_MODEL` (default `gpt-4o-mini`) and `ROUTERPLUS_BASE_URL` (default `https://api.routerplus.com/v1`).
+
+If RouterPlus returns HTTP 429 with `insufficient_quota`, add credit at https://app.routerplus.com/console/billing. The helper does not retry that error.
+
+---
+
 ## Project Structure
 
 ```
@@ -1492,7 +1513,11 @@ react-native-mediastore/
  │       ├── MediaStoreObserver.kt
  │       ├── MediaStorePermissions.kt
  │       ├── MediaStoreCache.kt
+ │       ├── artwork/
+ │       │   ├── ArtworkExtractor.kt
+ │       │   └── ArtworkSaver.kt
  │       ├── metadata/
+ │       │   ├── Media3InspectorExtractor.kt
  │       │   ├── MetadataService.kt
  │       │   ├── MetadataNormalizer.kt
  │       │   ├── MetadataCache.kt
@@ -1502,7 +1527,10 @@ react-native-mediastore/
  │       │   │   ├── MetadataReader.kt
  │       │   │   └── MetadataErrorCode.kt
  │       │   ├── audio/
- │       │   │   └── AudioMetadataExtractor.kt
+ │       │   │   ├── AudioMetadataExtractor.kt
+ │       │   │   ├── R128Parser.kt
+ │       │   │   ├── ReplayGainReader.kt
+ │       │   │   └── UnifiedAudioMetadataReader.kt
  │       │   ├── video/
  │       │   │   └── VideoMetadataExtractor.kt
  │       │   └── image/
@@ -1527,6 +1555,7 @@ react-native-mediastore/
  ├── ios/
  │   ├── RNMediaStore.podspec
  │   ├── MediaStoreModule.swift
+ │   ├── MediaStoreModule.m
  │   ├── MediaStoreRepository.swift
  │   ├── MediaStoreObserver.swift
  │   └── MediaStorePermissions.swift
@@ -1534,12 +1563,19 @@ react-native-mediastore/
  │   ├── index.ts
  │   ├── MediaStoreModule.ts
  │   ├── MediaStoreModule.types.ts
+ │   ├── audioMetadata.types.ts
  │   └── metadata.types.ts
  ├── docs/
  │   └── metadata-architecture.md
+ │   ├── scripts/
+ │   │   └── routerplus.js
+ │   ├── .env.example
  ├── build/
  ├── __tests__/
- │   └── types.test.ts
+ │   ├── index.test.ts
+ │   ├── metadata.test.ts
+ │   ├── types.test.ts
+ │   └── vnext.test.ts
  ├── example/
  │   ├── app/ (Music, Gallery, Documents, Search tabs)
  │   └── package.json

@@ -195,6 +195,13 @@ export async function getImages(
   return applyPlugins(result);
 }
 
+/**
+ * Fetch documents.
+ *
+ * Android reads documents from MediaStore. iOS has no system document index,
+ * so iOS reads supported document files from the app's Documents folder
+ * (including subfolders).
+ */
 export async function getDocuments(
   sort?: SortOptions,
   filter?: FilterOptions,
@@ -237,6 +244,12 @@ export async function getPlaylists(
   return NativeModule.getPlaylists(sort ?? null, pagination ?? null);
 }
 
+/**
+ * Group files into folders by `relativePath`.
+ *
+ * Android groups all indexed files. iOS has no filesystem folders for Photos
+ * media, so iOS groups the document files in the app's Documents folder.
+ */
 export async function getFolders(
   sort?: SortOptions,
   filter?: FilterOptions,
@@ -245,15 +258,21 @@ export async function getFolders(
   return NativeModule.getFolders(sort ?? null, filter ?? null, pagination ?? null);
 }
 
+/**
+ * Search audio, video, images, and documents.
+ *
+ * On iOS, documents are the supported document files in the app's Documents
+ * folder.
+ */
 export async function search(
   options: SearchOptions
 ): Promise<SearchResult> {
   const result = await NativeModule.search(options);
   return {
-    audio: applyPlugins(result.audio),
-    videos: applyPlugins(result.videos),
-    images: applyPlugins(result.images),
-    documents: applyPlugins(result.documents),
+    audio: await applyPlugins(result.audio),
+    videos: await applyPlugins(result.videos),
+    images: await applyPlugins(result.images),
+    documents: await applyPlugins(result.documents),
     totalCount: result.totalCount,
     query: result.query,
   };
@@ -264,12 +283,16 @@ export async function getById(
   id: string
 ): Promise<AudioItem | VideoItem | ImageItem | DocumentItem | null> {
   const result = await NativeModule.getById(mediaType, id);
-  return result ? applyPlugins([result])[0] : null;
+  if (!result) return null;
+  const items = await applyPlugins([result]);
+  return items[0] ?? null;
 }
 
 export async function getByUri(uri: string): Promise<AudioItem | VideoItem | ImageItem | DocumentItem | null> {
   const result = await NativeModule.getByUri(uri);
-  return result ? applyPlugins([result])[0] : null;
+  if (!result) return null;
+  const items = await applyPlugins([result]);
+  return items[0] ?? null;
 }
 
 export async function getDetailedMetadata(
@@ -487,7 +510,9 @@ export async function saveArtwork(
     options = maybeOptions ?? {};
   } else if (destOrOptions != null) {
     options = destOrOptions;
-    if (typeof maybeOptions?.format === "string") options = maybeOptions;
+  } else if (maybeOptions != null) {
+    // saveArtwork(uri, null, options): explicit null destination.
+    options = maybeOptions;
   }
   const merged: ArtworkSaveOptions = {
     preserveFormat: true,
@@ -852,18 +877,19 @@ export function getRegisteredPlugins(): MetadataPlugin[] {
   return Array.from(registeredPlugins.values());
 }
 
-function applyPlugins<T extends AudioItem | VideoItem | ImageItem | DocumentItem>(
+async function applyPlugins<T extends AudioItem | VideoItem | ImageItem | DocumentItem>(
   items: T[]
-): T[] {
+): Promise<T[]> {
   if (registeredPlugins.size === 0) return items;
 
-  return items.map((item) => {
+  const out: T[] = [];
+  for (const item of items) {
     const copy = { ...item } as unknown as Record<string, unknown>;
     const custom: Record<string, unknown> = {};
 
     for (const plugin of registeredPlugins.values()) {
       try {
-        const result = plugin.extract(item);
+        const result = await plugin.extract(item);
         if (result && typeof result === "object") {
           Object.assign(custom, result);
         }
@@ -876,6 +902,7 @@ function applyPlugins<T extends AudioItem | VideoItem | ImageItem | DocumentItem
       copy.customMetadata = { ...(existing ?? {}), ...custom };
     }
 
-    return copy as unknown as T;
-  });
+    out.push(copy as unknown as T);
+  }
+  return out;
 }

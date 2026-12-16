@@ -23,7 +23,7 @@ const duplicates = [...new Set(swiftFns.filter((n, i) => swiftFns.indexOf(n) !==
 if (duplicates.length) warn(`iOS: duplicate Swift methods: ${duplicates.join(", ")}`);
 
 const swiftExported = swiftFns.filter(
-  (n) => !["supportedEvents", "startObserving", "stopObserving", "requiresMainQueueSetup", "wrap", "failed"].includes(n)
+  (n) => !["supportedEvents", "startObserving", "stopObserving", "requiresMainQueueSetup", "wrap", "failed", "runInBackground"].includes(n)
 );
 const bridged = [...bridge.matchAll(/RCT_EXTERN_METHOD\(([a-zA-Z0-9_]+):/g)].map((m) => m[1]);
 
@@ -43,8 +43,8 @@ const spec = read("src/MediaStoreModule.ts");
 const specNames = [...spec.matchAll(/^\s{2}([a-zA-Z0-9_]+)\??\(/gm)].map((m) => m[1]);
 const kotlin = read("android/src/main/java/com/obsidian_north/mediastore/MediaStoreModule.kt");
 const kotlinMethods = [...kotlin.matchAll(/@ReactMethod\s+fun\s+([a-zA-Z0-9_]+)/g)].map((m) => m[1]);
-// getLibrary is intentionally implemented in JS (src/index.ts) rather than natively.
-const jsOnly = new Set(["getLibrary", "addListener", "removeListeners"]);
+// getLibrary is implemented in JS (src/index.ts) and is not part of the native spec.
+const jsOnly = new Set(["addListener", "removeListeners"]);
 const missingAndroid = specNames.filter((n) => !jsOnly.has(n) && !kotlinMethods.includes(n));
 if (missingAndroid.length) warn(`Android: spec methods with no @ReactMethod: ${missingAndroid.join(", ")}`);
 

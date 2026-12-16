@@ -113,23 +113,39 @@ class MediaStoreRepository(private val context: Context) {
 
   fun search(options: SearchOptionsRecord): SearchResultRecord {
     val query = options.query.trim()
-    val searchFilter = "${MediaStore.MediaColumns.TITLE} LIKE ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+    val baseFilter = "${MediaStore.MediaColumns.TITLE} LIKE ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
     val searchArgs = arrayOf("%$query%", "%$query%")
     val types = options.types ?: listOf("audio", "video", "image", "document")
     val mapper = MediaStoreMapper()
     val queryBuilder = MediaStoreQueryBuilder()
+    val filter = options.filter
+    val mediaFilter = queryBuilder.buildFilter(filter)
+    val mediaSelection = if (mediaFilter != null) "($baseFilter) AND ($mediaFilter)" else baseFilter
+    val docFilter = queryBuilder.buildDocumentFilter(filter)
+    val documentSelection = "($baseFilter) AND ($docFilter)"
+    val sortOrder = queryBuilder.buildSortOrder(options.sort)
+    val pagination = options.pagination
 
-    val audioItems = if (types.contains("audio")) queryAudio(queryBuilder.buildAudioProjection(), searchFilter, searchArgs, null)?.use { mapper.mapGenericToAudio(it) } ?: emptyList() else emptyList()
-    val videoItems = if (types.contains("video")) queryVideo(queryBuilder.buildVideoProjection(), searchFilter, searchArgs, null)?.use { mapper.mapGenericToVideo(it) } ?: emptyList() else emptyList()
-    val imageItems = if (types.contains("image")) queryImages(queryBuilder.buildImageProjection(), searchFilter, searchArgs, null)?.use { mapper.mapGenericToImage(it) } ?: emptyList() else emptyList()
-    val documentItems = if (types.contains("document")) {
-      val docMimeFilter = MimeUtils.getDocumentMimeFilter()
-      queryDocuments(queryBuilder.buildDocumentProjection(), "($searchFilter) AND (${MediaStore.Files.FileColumns.MIME_TYPE} IN ($docMimeFilter))", searchArgs, null)?.use { mapper.mapGenericToDocument(it) } ?: emptyList()
-    } else emptyList()
+    val audioItems = paginate(if (types.contains("audio")) queryAudio(queryBuilder.buildAudioProjection(), mediaSelection, searchArgs, sortOrder)?.use { mapper.mapGenericToAudio(it) } ?: emptyList() else emptyList(), pagination)
+    val videoItems = paginate(if (types.contains("video")) queryVideo(queryBuilder.buildVideoProjection(), mediaSelection, searchArgs, sortOrder)?.use { mapper.mapGenericToVideo(it) } ?: emptyList() else emptyList(), pagination)
+    val imageItems = paginate(if (types.contains("image")) queryImages(queryBuilder.buildImageProjection(), mediaSelection, searchArgs, sortOrder)?.use { mapper.mapGenericToImage(it) } ?: emptyList() else emptyList(), pagination)
+    val documentItems = paginate(if (types.contains("document")) {
+      queryDocuments(queryBuilder.buildDocumentProjection(), documentSelection, searchArgs, sortOrder)?.use { mapper.mapGenericToDocument(it) } ?: emptyList()
+    } else emptyList(), pagination)
 
     val totalCount = audioItems.size + videoItems.size + imageItems.size + documentItems.size
 
     return SearchResultRecord().apply { this.audio = audioItems; this.videos = videoItems; this.images = imageItems; this.documents = documentItems; this.totalCount = totalCount; this.query = query }
+  }
+
+  private fun <T> paginate(items: List<T>, pagination: PaginationOptionsRecord?): List<T> {
+    if (pagination == null) return items
+    var result = items
+    val offset = pagination.offset ?: 0
+    if (offset > 0) result = result.drop(offset)
+    val limit = pagination.limit
+    if (limit != null && limit > 0) result = result.take(limit)
+    return result
   }
 
   fun getStatistics(): StatisticsRecord {

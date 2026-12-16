@@ -46,7 +46,8 @@
     "test": "jest",
     "prepare": "npm run build",
     "sync-version": "node scripts/sync-version.js",
-    "check:native": "node scripts/check-native.js"
+    "check:native": "node scripts/check-native.js",
+    "routerplus": "node scripts/routerplus.js"
   },
   "files": [
     "build",

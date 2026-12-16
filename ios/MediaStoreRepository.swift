@@ -4,11 +4,52 @@ import UIKit
 import ImageIO
 import PDFKit
 import CoreMedia
+import CryptoKit
 
 class MediaStoreRepository {
   private let imageManager = PHCachingImageManager()
   static var lastRefreshTimestamp: Double = Date().timeIntervalSince1970 * 1000
   private static var knownAssetIds: Set<String> = []
+  private static var knownDocumentPaths: Set<String> = []
+
+  // Shared caches. Bridge calls run on background queues and create a new
+  // repository instance each time, so shared state is static and locked.
+  private static let cacheLock = NSLock()
+  private static var documentCacheItems: [[String: Any?]]?
+  private static var documentCacheDate: Date = .distantPast
+  private static var documentCacheRootMtime: Date?
+  private static var audioMetadataCache: [String: (modified: Double, metadata: [String: Any?])] = [:]
+  private static let documentCacheTTL: TimeInterval = 2.0
+  private static let audioMetadataCacheLimit = 2000
+
+  /// Reset in-memory refresh state. Called by `refresh()`.
+  static func resetRefreshState() {
+    knownAssetIds = []
+    knownDocumentPaths = []
+    lastRefreshTimestamp = Date().timeIntervalSince1970 * 1000
+    invalidateDocumentCache()
+    cacheLock.lock()
+    audioMetadataCache.removeAll()
+    cacheLock.unlock()
+  }
+
+  /// Drop the cached Documents scan. The next query rescans the folder.
+  static func invalidateDocumentCache() {
+    cacheLock.lock()
+    documentCacheItems = nil
+    documentCacheDate = .distantPast
+    documentCacheRootMtime = nil
+    cacheLock.unlock()
+  }
+
+  private static func storeAudioMetadataCache(key: String, modified: Double, metadata: [String: Any?]) {
+    cacheLock.lock()
+    if audioMetadataCache.count >= audioMetadataCacheLimit {
+      audioMetadataCache.removeAll()
+    }
+    audioMetadataCache[key] = (modified, metadata)
+    cacheLock.unlock()
+  }
 
   // MARK: - Public PHAsset file URL helpers (replaces private KVC value(forKey:"URL"))
 
@@ -57,13 +98,7 @@ class MediaStoreRepository {
   // MARK: - Audio
 
   func getAudio(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.audio.rawValue)
-
-    applyFilterOptions(fetchOptions, filter: filter)
-    applySortOptions(fetchOptions, sort: sort, mediaType: .audio)
-
-    let results = PHAsset.fetchAssets(with: .audio, options: fetchOptions)
+    let results = PHAsset.fetchAssets(with: .audio, options: nil)
     var items: [[String: Any?]] = []
 
     results.enumerateObjects { asset, _, _ in
@@ -71,38 +106,28 @@ class MediaStoreRepository {
       items.append(self.mapAudioAsset(asset, metadata: metadata))
     }
 
-    return applyPagination(items, pagination: pagination)
+    let filtered = applyItemFilter(items, filter: filter)
+    return applyPagination(applySorting(filtered, sort: sort), pagination: pagination)
   }
 
   // MARK: - Videos
 
   func getVideos(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.video.rawValue)
-
-    applyFilterOptions(fetchOptions, filter: filter)
-    applySortOptions(fetchOptions, sort: sort, mediaType: .video)
-
-    let results = PHAsset.fetchAssets(with: .video, options: fetchOptions)
+    let results = PHAsset.fetchAssets(with: .video, options: nil)
     var items: [[String: Any?]] = []
 
     results.enumerateObjects { asset, _, _ in
       items.append(self.mapVideoAsset(asset))
     }
 
-    return applyPagination(items, pagination: pagination)
+    let filtered = applyItemFilter(items, filter: filter)
+    return applyPagination(applySorting(filtered, sort: sort), pagination: pagination)
   }
 
   // MARK: - Images
 
   func getImages(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
-
-    applyFilterOptions(fetchOptions, filter: filter)
-    applySortOptions(fetchOptions, sort: sort, mediaType: .image)
-
-    let results = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+    let results = PHAsset.fetchAssets(with: .image, options: nil)
     var items: [[String: Any?]] = []
 
     results.enumerateObjects { asset, _, _ in
@@ -110,13 +135,262 @@ class MediaStoreRepository {
       items.append(self.mapImageAsset(asset, metadata: metadata))
     }
 
-    return applyPagination(items, pagination: pagination)
+    let filtered = applyItemFilter(items, filter: filter)
+    return applyPagination(applySorting(filtered, sort: sort), pagination: pagination)
   }
 
-  // MARK: - Documents (iOS has no direct equivalent - returns empty)
+  // MARK: - Documents (iOS: files in the app's Documents folder)
+
+  /// Supported document extensions and their MIME types. Matches the Android
+  /// `MimeUtils.documentMimeTypes` list so both platforms return the same types.
+  private static let documentExtensionToMime: [String: String] = [
+    "pdf": "application/pdf",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt": "application/vnd.ms-powerpoint",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "txt": "text/plain",
+    "epub": "application/epub+zip",
+    "rtf": "application/rtf",
+    "csv": "text/csv",
+    "json": "application/json",
+    "xml": "application/xml",
+    "md": "text/markdown",
+    "html": "text/html",
+    "htm": "text/html",
+    "odt": "application/vnd.oasis.opendocument.text",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+    "odp": "application/vnd.oasis.opendocument.presentation",
+    "odg": "application/vnd.oasis.opendocument.graphics",
+    "tar": "application/x-tar",
+    "gz": "application/gzip",
+    "bz2": "application/x-bzip2",
+    "xz": "application/x-xz",
+    "zst": "application/zstd",
+    "pages": "application/x-iwork-pages-sffpages",
+    "numbers": "application/x-iwork-numbers-sffnumbers",
+    "key": "application/x-iwork-keynote-sffkey",
+    "zip": "application/zip",
+    "rar": "application/x-rar-compressed",
+    "7z": "application/x-7z-compressed"
+  ]
+
+  /// Scan the app's Documents folder (recursively) for supported document files.
+  /// Returns the cached scan when it is fresh and the root folder is unchanged.
+  private func scanDocumentItems() -> [[String: Any?]] {
+    let rootMtime = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+      .flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+
+    MediaStoreRepository.cacheLock.lock()
+    let cachedItems = MediaStoreRepository.documentCacheItems
+    let cachedDate = MediaStoreRepository.documentCacheDate
+    let cachedMtime = MediaStoreRepository.documentCacheRootMtime
+    MediaStoreRepository.cacheLock.unlock()
+
+    if let items = cachedItems,
+       Date().timeIntervalSince(cachedDate) < MediaStoreRepository.documentCacheTTL,
+       cachedMtime == rootMtime {
+      return items
+    }
+    return MediaStoreRepository.scanDocumentsFresh()
+  }
+
+  /// Force a Documents folder scan and replace the cache. Used by the
+  /// document watcher and by `scanDocumentItems()` on a cache miss.
+  @discardableResult
+  static func scanDocumentsFresh() -> [[String: Any?]] {
+    let fm = FileManager.default
+    guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return [] }
+    let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
+    let rootMtime = (try? docsURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+
+    guard let enumerator = fm.enumerator(at: docsURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+      return []
+    }
+
+    let rootPath = docsURL.standardizedFileURL.path
+    var items: [[String: Any?]] = []
+
+    for case let fileURL as URL in enumerator {
+      let ext = fileURL.pathExtension.lowercased()
+      guard let mime = documentExtensionToMime[ext] else { continue }
+      let values = try? fileURL.resourceValues(forKeys: Set(keys))
+      guard values?.isRegularFile == true else { continue }
+
+      let path = fileURL.standardizedFileURL.path
+      var relative = path.hasPrefix(rootPath) ? String(path.dropFirst(rootPath.count)) : ""
+      while relative.hasPrefix("/") { relative.removeFirst() }
+
+      let relativePath: String
+      if let slash = relative.lastIndex(of: "/") {
+        relativePath = String(relative[..<slash]) + "/"
+      } else {
+        relativePath = ""
+      }
+
+      let name = fileURL.deletingPathExtension().lastPathComponent
+      let created = (values?.creationDate ?? Date()).timeIntervalSince1970 * 1000
+      let modified = (values?.contentModificationDate ?? values?.creationDate ?? Date()).timeIntervalSince1970 * 1000
+
+      items.append([
+        "id": path,
+        "uri": fileURL.absoluteString,
+        "name": name,
+        "title": name,
+        "size": Double(values?.fileSize ?? 0),
+        "mimeType": mime,
+        "extension": ext,
+        "relativePath": relativePath,
+        "dateAdded": created,
+        "dateModified": modified,
+        "isFavorite": false
+      ])
+    }
+
+    cacheLock.lock()
+    documentCacheItems = items
+    documentCacheDate = Date()
+    documentCacheRootMtime = rootMtime
+    cacheLock.unlock()
+
+    return items
+  }
+
+  private func applyItemFilter(_ items: [[String: Any?]], filter: Any?) -> [[String: Any?]] {
+    guard let f = filter as? [String: Any?] else { return items }
+    let minSize = (f["minSize"] as? NSNumber)?.doubleValue
+    let maxSize = (f["maxSize"] as? NSNumber)?.doubleValue
+    let minDuration = (f["minDuration"] as? NSNumber)?.doubleValue
+    let maxDuration = (f["maxDuration"] as? NSNumber)?.doubleValue
+    let minResolution = (f["minResolution"] as? NSNumber)?.doubleValue
+    let maxResolution = (f["maxResolution"] as? NSNumber)?.doubleValue
+    let startDate = (f["startDate"] as? NSNumber)?.doubleValue
+    let endDate = (f["endDate"] as? NSNumber)?.doubleValue
+    let folder = f["folder"] as? String
+    let album = f["album"] as? String
+    let artist = f["artist"] as? String
+    let favoritesOnly = (f["favoritesOnly"] as? Bool) ?? false
+    let exts = f["extensions"] as? [String] ?? []
+    let mimes = f["mimeTypes"] as? [String] ?? []
+    let wantedExts = exts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
+
+    return items.filter { item in
+      let size = (item["size"] as? NSNumber)?.doubleValue ?? 0
+      if let v = minSize, size < v { return false }
+      if let v = maxSize, size > v { return false }
+      if let v = minDuration {
+        if let d = (item["duration"] as? NSNumber)?.doubleValue, d < v { return false }
+      }
+      if let v = maxDuration {
+        if let d = (item["duration"] as? NSNumber)?.doubleValue, d > v { return false }
+      }
+      if minResolution != nil || maxResolution != nil {
+        guard let w = (item["width"] as? NSNumber)?.doubleValue,
+              let h = (item["height"] as? NSNumber)?.doubleValue else { return false }
+        let pixels = w * h
+        if let v = minResolution, pixels < v { return false }
+        if let v = maxResolution, pixels > v { return false }
+      }
+      if let v = startDate {
+        if let added = (item["dateAdded"] as? NSNumber)?.doubleValue, added < v { return false }
+      }
+      if let v = endDate {
+        if let added = (item["dateAdded"] as? NSNumber)?.doubleValue, added > v { return false }
+      }
+      if let v = folder, !v.isEmpty {
+        let rel = item["relativePath"] as? String ?? ""
+        if !rel.hasPrefix(v) { return false }
+      }
+      if let v = album, !v.isEmpty {
+        if (item["album"] as? String) != v { return false }
+      }
+      if let v = artist, !v.isEmpty {
+        if (item["artist"] as? String) != v { return false }
+      }
+      if favoritesOnly {
+        if (item["isFavorite"] as? Bool) != true { return false }
+      }
+      if !wantedExts.isEmpty {
+        let ext = ((item["fileExtension"] as? String)
+          ?? (item["extension"] as? String)
+          ?? (((item["uri"] as? String) ?? "") as NSString).pathExtension).lowercased()
+        if !wantedExts.contains(ext) { return false }
+      }
+      if !mimes.isEmpty {
+        let mime = (item["mimeType"] as? String ?? "").lowercased()
+        let matched = mimes.contains { pattern in
+          let p = pattern.lowercased()
+          if p.hasSuffix("/*") { return mime.hasPrefix(String(p.dropLast())) }
+          return mime == p
+        }
+        if !matched { return false }
+      }
+      return true
+    }
+  }
+
+  private func applyDocumentFilter(_ items: [[String: Any?]], filter: Any?) -> [[String: Any?]] {
+    guard let filterDict = filter as? [String: Any?] else { return items }
+
+    return items.filter { item in
+      if let minSize = filterDict["minSize"] as? Double,
+         let size = item["size"] as? Double, size < minSize { return false }
+      if let maxSize = filterDict["maxSize"] as? Double,
+         let size = item["size"] as? Double, size > maxSize { return false }
+      if let startDate = filterDict["startDate"] as? Double,
+         let added = item["dateAdded"] as? Double, added < startDate { return false }
+      if let endDate = filterDict["endDate"] as? Double,
+         let added = item["dateAdded"] as? Double, added > endDate { return false }
+      if let folder = filterDict["folder"] as? String, !folder.isEmpty,
+         let relativePath = item["relativePath"] as? String, !relativePath.hasPrefix(folder) { return false }
+      if let exts = filterDict["extensions"] as? [String], !exts.isEmpty,
+         let ext = item["extension"] as? String {
+        let wanted = exts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
+        if !wanted.contains(ext.lowercased()) { return false }
+      }
+      if let mimes = filterDict["mimeTypes"] as? [String], !mimes.isEmpty,
+         let mime = item["mimeType"] as? String {
+        let matched = mimes.contains { pattern in
+          if pattern.hasSuffix("/*") {
+            return mime.hasPrefix(String(pattern.dropLast()))
+          }
+          return mime.caseInsensitiveCompare(pattern) == .orderedSame
+        }
+        if !matched { return false }
+      }
+      return true
+    }
+  }
 
   func getDocuments(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
-    return []
+    let items = applyDocumentFilter(scanDocumentItems(), filter: filter)
+    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
+  }
+
+  private func findDocument(id: String) -> [String: Any?]? {
+    let items = scanDocumentItems()
+    if let item = items.first(where: { ($0["id"] as? String) == id }) { return item }
+    if let url = URL(string: id), url.scheme == "file" {
+      let path = url.standardizedFileURL.path
+      return items.first(where: { ($0["id"] as? String) == path })
+    }
+    return nil
+  }
+
+  private func findDocument(uri: String) -> [String: Any?]? {
+    let items = scanDocumentItems()
+    if let item = items.first(where: { ($0["uri"] as? String) == uri }) { return item }
+    if let url = URL(string: uri), url.scheme == "file" {
+      let path = url.standardizedFileURL.path
+      return items.first(where: { ($0["id"] as? String) == path })
+    }
+    if URL(string: uri)?.scheme == nil && FileManager.default.fileExists(atPath: uri) {
+      let path = URL(fileURLWithPath: uri).standardizedFileURL.path
+      return items.first(where: { ($0["id"] as? String) == path })
+    }
+    return nil
   }
 
   // MARK: - Albums
@@ -129,20 +403,28 @@ class MediaStoreRepository {
     }
 
     var items: [[String: Any?]] = []
+    var seen = Set<String>()
 
     for type in albumTypes {
       let collections = PHAssetCollection.fetchAssetCollections(with: type, options: nil)
       collections.enumerateObjects { collection, _, _ in
+        let id = collection.localIdentifier
+        if seen.contains(id) { return }
         let fetchOptions = PHFetchOptions()
-        fetchOptions.predicate = NSPredicate(format: "mediaType IN %@",
-          [PHAssetMediaType.audio.rawValue, PHAssetMediaType.video.rawValue])
+        fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.audio.rawValue)
 
         let assets = PHAsset.fetchAssets(in: collection, options: fetchOptions)
         if assets.count > 0 {
+          seen.insert(id)
+          var artist = ""
+          if let first = assets.firstObject {
+            let meta = self.getAudioMetadata(for: first)
+            artist = meta["artist"] as? String ?? ""
+          }
           items.append([
-            "id": collection.localIdentifier,
+            "id": id,
             "title": collection.localizedTitle ?? "",
-            "artist": "",
+            "artist": artist,
             "songCount": assets.count,
             "duration": self.calculateTotalDuration(assets: assets),
             "artworkUri": self.getAlbumArtworkUri(collection: collection),
@@ -153,22 +435,25 @@ class MediaStoreRepository {
       }
     }
 
-    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
+    let filtered = applyItemFilter(items, filter: filter)
+    return applyPagination(applySorting(filtered, sort: sort), pagination: pagination)
   }
 
   // MARK: - Artists
 
   func getArtists(sort: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.audio.rawValue)
-
-    let results = PHAsset.fetchAssets(with: .audio, options: fetchOptions)
+    let results = PHAsset.fetchAssets(with: .audio, options: nil)
     var artistMap: [String: [String: Any?]] = [:]
+    var albumsByArtist: [String: Set<String>] = [:]
 
     results.enumerateObjects { asset, _, _ in
-      let artist = self.getAudioArtist(for: asset) ?? "Unknown Artist"
+      let meta = self.getAudioMetadata(for: asset)
+      let artist = (meta["artist"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown Artist"
+      let album = meta["album"] as? String ?? ""
+      let durationMs = Double(Int(asset.duration * 1000))
       if var existing = artistMap[artist] {
         existing["songCount"] = (existing["songCount"] as? Int ?? 0) + 1
+        existing["duration"] = (existing["duration"] as? Double ?? 0) + durationMs
         artistMap[artist] = existing
       } else {
         artistMap[artist] = [
@@ -176,36 +461,43 @@ class MediaStoreRepository {
           "name": artist,
           "albumCount": 0,
           "songCount": 1,
-          "duration": asset.duration,
-          "dateAdded": asset.creationDate?.timeIntervalSince1970 ?? 0
+          "duration": durationMs,
+          "dateAdded": (asset.creationDate ?? Date()).timeIntervalSince1970 * 1000
         ]
+      }
+      if !album.isEmpty {
+        albumsByArtist[artist, default: []].insert(album)
       }
     }
 
-    let items = Array(artistMap.values)
+    var items = Array(artistMap.values)
+    for i in items.indices {
+      let name = items[i]["name"] as? String ?? ""
+      items[i]["albumCount"] = albumsByArtist[name]?.count ?? 0
+    }
     return applyPagination(applySorting(items, sort: sort), pagination: pagination)
   }
 
   // MARK: - Genres
 
   func getGenres(sort: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.audio.rawValue)
-
-    let results = PHAsset.fetchAssets(with: .audio, options: fetchOptions)
+    let results = PHAsset.fetchAssets(with: .audio, options: nil)
     var genreMap: [String: [String: Any?]] = [:]
 
     results.enumerateObjects { asset, _, _ in
-      let genre = self.getAudioGenre(for: asset) ?? "Unknown"
+      let meta = self.getAudioMetadata(for: asset)
+      let genre = (meta["genre"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown"
+      let durationMs = Double(Int(asset.duration * 1000))
       if var existing = genreMap[genre] {
         existing["songCount"] = (existing["songCount"] as? Int ?? 0) + 1
+        existing["duration"] = (existing["duration"] as? Double ?? 0) + durationMs
         genreMap[genre] = existing
       } else {
         genreMap[genre] = [
           "id": genre,
           "name": genre,
           "songCount": 1,
-          "duration": asset.duration
+          "duration": durationMs
         ]
       }
     }
@@ -216,46 +508,39 @@ class MediaStoreRepository {
 
   // MARK: - Playlists
 
+  // Photos has no playlist store. Android reads MediaStore audio playlists
+  // (.m3u/.pls); iOS has no public API for that, so this returns an empty list
+  // instead of a wrong or crashing query.
   func getPlaylists(sort: Any?, pagination: Any?) -> [[String: Any?]] {
-    let collections = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumPlaylists, options: nil)
-    var items: [[String: Any?]] = []
-
-    collections.enumerateObjects { collection, _, _ in
-      let assets = PHAsset.fetchAssets(in: collection, options: nil)
-      items.append([
-        "id": collection.localIdentifier,
-        "name": collection.localizedTitle ?? "",
-        "songCount": assets.count,
-        "duration": self.calculateTotalDuration(assets: assets),
-        "dateAdded": (collection.startDate ?? Date()).timeIntervalSince1970 * 1000,
-        "dateModified": (collection.endDate ?? Date()).timeIntervalSince1970 * 1000
-      ])
-    }
-
-    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
+    return []
   }
 
-  // MARK: - Folders
+  // MARK: - Folders (iOS: group app Documents files by relativePath, like Android)
 
   func getFolders(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
-    var items: [[String: Any?]] = []
+    var folderMap: [String: [String: Any?]] = [:]
 
-    let albums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .any, options: nil)
-    albums.enumerateObjects { collection, _, _ in
-      let assets = PHAsset.fetchAssets(in: collection, options: nil)
-      if assets.count > 0 {
-        let path = collection.localizedTitle ?? ""
-        items.append([
-          "id": collection.localIdentifier,
-          "name": path,
+    for item in applyDocumentFilter(scanDocumentItems(), filter: filter) {
+      guard let path = item["relativePath"] as? String, !path.isEmpty else { continue }
+      let size = item["size"] as? Double ?? 0
+      if var folder = folderMap[path] {
+        folder["fileCount"] = (folder["fileCount"] as? Int ?? 0) + 1
+        folder["totalSize"] = (folder["totalSize"] as? Double ?? 0) + size
+        folderMap[path] = folder
+      } else {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let name = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        folderMap[path] = [
+          "id": path,
+          "name": name,
           "path": path,
-          "fileCount": assets.count,
-          "totalSize": self.calculateTotalSize(assets: assets)
-        ])
+          "fileCount": 1,
+          "totalSize": size
+        ]
       }
     }
 
-    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
+    return applyPagination(applySorting(Array(folderMap.values), sort: sort), pagination: pagination)
   }
 
   // MARK: - Folder Statistics
@@ -263,58 +548,68 @@ class MediaStoreRepository {
   func getFolderStatistics(folderPath: String?) -> [[String: Any?]] {
     var folderMap: [String: [String: Any?]] = [:]
 
-    let albums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .any, options: nil)
-    albums.enumerateObjects { collection, _, _ in
-      let assets = PHAsset.fetchAssets(in: collection, options: nil)
-      if assets.count > 0 {
-        let path = collection.localizedTitle ?? ""
+    for item in scanDocumentItems() {
+      guard let path = item["relativePath"] as? String, !path.isEmpty else { continue }
+      if let prefix = folderPath, !prefix.isEmpty, !path.hasPrefix(prefix) { continue }
 
-        if let filterPath = folderPath, !path.hasPrefix(filterPath) {
-          return
-        }
+      let size = (item["size"] as? NSNumber)?.doubleValue ?? 0
+      let mime = (item["mimeType"] as? String ?? "").lowercased()
+      let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+      let name = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
 
-        var totalSize: Double = 0
-        var histogram: [String: Int] = [
+      if var folder = folderMap[path] {
+        folder["fileCount"] = (folder["fileCount"] as? Int ?? 0) + 1
+        folder["totalSize"] = (folder["totalSize"] as? Double ?? 0) + size
+        var histogram = folder["histogram"] as? [String: Int] ?? [:]
+        incrementHistogram(&histogram, size: size)
+        folder["histogram"] = histogram
+        var breakdown = folder["mediaTypeBreakdown"] as? [String: Int] ?? [:]
+        incrementBreakdown(&breakdown, mime: mime)
+        folder["mediaTypeBreakdown"] = breakdown
+        folderMap[path] = folder
+      } else {
+        var histogram = [
           "lessThan1MB": 0, "from1to10MB": 0,
           "from10to100MB": 0, "from100MBto1GB": 0, "greaterThan1GB": 0
         ]
-        var typeBreakdown: [String: Int] = ["audio": 0, "video": 0, "image": 0, "document": 0]
-
-        assets.enumerateObjects { asset, _, _ in
-          let size = self.getAssetFileSize(asset)
-          totalSize += size
-
-          let sizeMB = size / (1024 * 1024)
-          if sizeMB < 1 { histogram["lessThan1MB"]! += 1 }
-          else if sizeMB < 10 { histogram["from1to10MB"]! += 1 }
-          else if sizeMB < 100 { histogram["from10to100MB"]! += 1 }
-          else if sizeMB < 1024 { histogram["from100MBto1GB"]! += 1 }
-          else { histogram["greaterThan1GB"]! += 1 }
-
-          switch asset.mediaType {
-          case .audio: typeBreakdown["audio"]! += 1
-          case .video: typeBreakdown["video"]! += 1
-          case .image: typeBreakdown["image"]! += 1
-          default: typeBreakdown["document"]! += 1
-          }
-        }
-
-        let avgSize = assets.count > 0 ? Double(totalSize) / Double(assets.count) : 0.0
-
+        incrementHistogram(&histogram, size: size)
+        var breakdown = ["audio": 0, "video": 0, "image": 0, "document": 0]
+        incrementBreakdown(&breakdown, mime: mime)
         folderMap[path] = [
           "id": path,
-          "name": path,
+          "name": name,
           "path": path,
-          "fileCount": assets.count,
-          "totalSize": totalSize,
+          "fileCount": 1,
+          "totalSize": size,
           "histogram": histogram,
-          "mediaTypeBreakdown": typeBreakdown,
-          "averageFileSize": avgSize
+          "mediaTypeBreakdown": breakdown,
+          "averageFileSize": 0.0
         ]
       }
     }
 
-    return Array(folderMap.values)
+    return folderMap.values.map { folder in
+      var out = folder
+      let count = out["fileCount"] as? Int ?? 0
+      let total = out["totalSize"] as? Double ?? 0
+      out["averageFileSize"] = count > 0 ? total / Double(count) : 0.0
+      return out
+    }
+  }
+
+  private func incrementHistogram(_ histogram: inout [String: Int], size: Double) {
+    if size < 1_048_576 { histogram["lessThan1MB", default: 0] += 1 }
+    else if size < 10_485_760 { histogram["from1to10MB", default: 0] += 1 }
+    else if size < 104_857_600 { histogram["from10to100MB", default: 0] += 1 }
+    else if size < 1_073_741_824 { histogram["from100MBto1GB", default: 0] += 1 }
+    else { histogram["greaterThan1GB", default: 0] += 1 }
+  }
+
+  private func incrementBreakdown(_ breakdown: inout [String: Int], mime: String) {
+    if mime.hasPrefix("audio/") { breakdown["audio", default: 0] += 1 }
+    else if mime.hasPrefix("video/") { breakdown["video", default: 0] += 1 }
+    else if mime.hasPrefix("image/") { breakdown["image", default: 0] += 1 }
+    else { breakdown["document", default: 0] += 1 }
   }
 
   // MARK: - Incremental Refresh
@@ -324,6 +619,7 @@ class MediaStoreRepository {
     let sinceDate = Date(timeIntervalSince1970: since / 1000)
     var addedCount = 0
     var modifiedCount = 0
+    var removedCount = 0
 
     let fetchOptions = PHFetchOptions()
     fetchOptions.predicate = NSPredicate(format: "modificationDate >= %@", sinceDate as NSDate)
@@ -343,12 +639,38 @@ class MediaStoreRepository {
       }
     }
 
+    // Documents in the app's Documents folder.
+    let documents = scanDocumentItems()
+    var currentDocPaths = Set<String>()
+    for item in documents {
+      guard let path = item["id"] as? String else { continue }
+      currentDocPaths.insert(path)
+      if MediaStoreRepository.knownDocumentPaths.contains(path) {
+        let modified = (item["dateModified"] as? NSNumber)?.doubleValue ?? 0
+        if modified >= since { modifiedCount += 1 }
+      } else {
+        addedCount += 1
+        MediaStoreRepository.knownDocumentPaths.insert(path)
+      }
+    }
+    removedCount += MediaStoreRepository.knownDocumentPaths.subtracting(currentDocPaths).count
+    MediaStoreRepository.knownDocumentPaths = MediaStoreRepository.knownDocumentPaths.union(currentDocPaths)
+
+    // Removed photos: only for asset identifiers seen in earlier refreshes.
+    var present = Set<String>()
+    for type in [PHAssetMediaType.audio, PHAssetMediaType.video, PHAssetMediaType.image] {
+      let all = PHAsset.fetchAssets(with: type, options: nil)
+      all.enumerateObjects { asset, _, _ in present.insert(asset.localIdentifier) }
+    }
+    removedCount += MediaStoreRepository.knownAssetIds.subtracting(present).count
+    MediaStoreRepository.knownAssetIds = MediaStoreRepository.knownAssetIds.intersection(present)
+
     MediaStoreRepository.lastRefreshTimestamp = Date().timeIntervalSince1970 * 1000
 
     return [
       "added": addedCount,
       "modified": modifiedCount,
-      "removed": 0,
+      "removed": removedCount,
       "timestamp": MediaStoreRepository.lastRefreshTimestamp
     ]
   }
@@ -362,50 +684,71 @@ class MediaStoreRepository {
     }
 
     let types = options["types"] as? [String] ?? ["audio", "video", "image", "document"]
+    let filter: Any? = options["filter"] ?? nil
+    let sort: Any? = options["sort"] ?? nil
+    let pagination: Any? = options["pagination"] ?? nil
+    let lowered = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+
+    func matches(_ item: [String: Any?]) -> Bool {
+      let title = (item["title"] as? String ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+      if title.contains(lowered) { return true }
+      let name = (item["name"] as? String ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+      if name.contains(lowered) { return true }
+      if let uri = item["uri"] as? String {
+        let filename = (uri as NSString).lastPathComponent.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        if filename.contains(lowered) { return true }
+      }
+      let displayName = (item["displayName"] as? String ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+      return displayName.contains(lowered)
+    }
+
+    func finish(_ items: [[String: Any?]]) -> [[String: Any?]] {
+      let matched = self.applyItemFilter(items.filter(matches), filter: filter)
+      return self.applyPagination(self.applySorting(matched, sort: sort), pagination: pagination)
+    }
 
     var audioItems: [[String: Any?]] = []
     var videoItems: [[String: Any?]] = []
     var imageItems: [[String: Any?]] = []
+    var documentItems: [[String: Any?]] = []
 
     if types.contains("audio") {
-      let fetchOptions = PHFetchOptions()
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d AND (title CONTAINS[cd] %@ OR (SUBSTRING(localizedTitle, 1, %d) ==[cd] %@))",
-        PHAssetMediaType.audio.rawValue, query, query.count, query)
-      let results = PHAsset.fetchAssets(with: .audio, options: fetchOptions)
+      let results = PHAsset.fetchAssets(with: .audio, options: nil)
       results.enumerateObjects { asset, _, _ in
         let metadata = self.getAudioMetadata(for: asset)
         audioItems.append(self.mapAudioAsset(asset, metadata: metadata))
       }
+      audioItems = finish(audioItems)
     }
 
     if types.contains("video") {
-      let fetchOptions = PHFetchOptions()
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d AND title CONTAINS[cd] %@",
-        PHAssetMediaType.video.rawValue, query)
-      let results = PHAsset.fetchAssets(with: .video, options: fetchOptions)
+      let results = PHAsset.fetchAssets(with: .video, options: nil)
       results.enumerateObjects { asset, _, _ in
         videoItems.append(self.mapVideoAsset(asset))
       }
+      videoItems = finish(videoItems)
     }
 
     if types.contains("image") {
-      let fetchOptions = PHFetchOptions()
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d AND title CONTAINS[cd] %@",
-        PHAssetMediaType.image.rawValue, query)
-      let results = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+      let results = PHAsset.fetchAssets(with: .image, options: nil)
       results.enumerateObjects { asset, _, _ in
         let metadata = self.getImageMetadata(for: asset)
         imageItems.append(self.mapImageAsset(asset, metadata: metadata))
       }
+      imageItems = finish(imageItems)
     }
 
-    let totalCount = audioItems.count + videoItems.count + imageItems.count
+    if types.contains("document") {
+      documentItems = finish(scanDocumentItems())
+    }
+
+    let totalCount = audioItems.count + videoItems.count + imageItems.count + documentItems.count
 
     return [
       "audio": audioItems,
       "videos": videoItems,
       "images": imageItems,
-      "documents": [],
+      "documents": documentItems,
       "totalCount": totalCount,
       "query": query
     ]
@@ -414,6 +757,7 @@ class MediaStoreRepository {
   // MARK: - Lookups
 
   func getById(mediaType: String, id: String) -> [String: Any?]? {
+    if mediaType == "document" { return findDocument(id: id) }
     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
     guard let asset = fetchResult.firstObject else { return nil }
 
@@ -424,7 +768,7 @@ class MediaStoreRepository {
     case "video":
       return mapVideoAsset(asset)
     case "image":
-      let metadata = getImageMetadata(for: asset)
+      let metadata = getImageMetadata(for: asset, includeCameraDetails: true)
       return mapImageAsset(asset, metadata: metadata)
     default:
       return nil
@@ -432,6 +776,7 @@ class MediaStoreRepository {
   }
 
   func getByUri(uri: String) -> [String: Any?]? {
+    if let document = findDocument(uri: uri) { return document }
     // Try to fetch by local identifier
     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [uri], options: nil)
     guard let asset = fetchResult.firstObject else { return nil }
@@ -472,6 +817,9 @@ class MediaStoreRepository {
   // MARK: - Detailed Metadata
 
   func getDetailedMetadata(mediaType: String, id: String) -> [String: Any?]? {
+    if mediaType == "document" || FileManager.default.fileExists(atPath: id) || URL(string: id)?.scheme == "file" {
+      return getDetailedMetadataByUri(uri: id)
+    }
     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
     guard let asset = fetchResult.firstObject else { return nil }
 
@@ -540,6 +888,16 @@ class MediaStoreRepository {
 
   @available(iOS 16.0, *)
   func getDetailedMetadataAsync(mediaType: String, id: String) async -> [String: Any?]? {
+    if mediaType == "document" || FileManager.default.fileExists(atPath: id) || URL(string: id)?.scheme == "file" {
+      let url: URL
+      if let candidate = URL(string: id), candidate.scheme == "file" {
+        url = candidate
+      } else {
+        url = URL(fileURLWithPath: id)
+      }
+      let mime = documentExtensionToMime[url.pathExtension.lowercased()] ?? mimeTypeFromExtension(url.pathExtension)
+      return await extractMetadataAsync(for: url, mediaType: "document", mimeType: mime)
+    }
     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
     guard let asset = fetchResult.firstObject else { return nil }
     let resources = PHAssetResource.assetResources(for: asset)
@@ -601,147 +959,169 @@ class MediaStoreRepository {
 
   func getRecent(mediaType: String?, limit: Int?) -> [[String: Any?]] {
     let actualLimit = limit ?? 50
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-
-    if let type = mediaType {
-      let assetType = mapMediaType(type)
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d", assetType.rawValue)
-    }
-
-    let results = PHAsset.fetchAssets(with: fetchOptions)
+    let types = mediaType != nil ? [mediaType!] : ["audio", "video", "image", "document"]
     var items: [[String: Any?]] = []
 
-    let count = min(results.count, actualLimit)
-    for i in 0..<count {
-      let asset = results.object(at: i)
-      switch asset.mediaType {
-      case .audio:
-        let metadata = getAudioMetadata(for: asset)
-        items.append(mapAudioAsset(asset, metadata: metadata))
-      case .video:
-        items.append(mapVideoAsset(asset))
-      case .image:
-        let metadata = getImageMetadata(for: asset)
-        items.append(mapImageAsset(asset, metadata: metadata))
-      default:
-        break
+    if types.contains("audio") {
+      let results = PHAsset.fetchAssets(with: .audio, options: nil)
+      results.enumerateObjects { asset, _, _ in
+        let metadata = self.getAudioMetadata(for: asset)
+        items.append(self.mapAudioAsset(asset, metadata: metadata))
       }
     }
+    if types.contains("video") {
+      let results = PHAsset.fetchAssets(with: .video, options: nil)
+      results.enumerateObjects { asset, _, _ in items.append(self.mapVideoAsset(asset)) }
+    }
+    if types.contains("image") {
+      let results = PHAsset.fetchAssets(with: .image, options: nil)
+      results.enumerateObjects { asset, _, _ in
+        let metadata = self.getImageMetadata(for: asset)
+        items.append(self.mapImageAsset(asset, metadata: metadata))
+      }
+    }
+    if types.contains("document") {
+      items.append(contentsOf: scanDocumentItems())
+    }
 
-    return items
+    let recentSort: [String: Any?] = ["field": "dateAdded", "order": "desc"]
+    let sorted = applySorting(items, sort: recentSort)
+    return Array(sorted.prefix(actualLimit))
   }
 
   // MARK: - Favorites
 
   func getFavorites(mediaType: String?, sort: Any?, pagination: Any?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    fetchOptions.predicate = NSPredicate(format: "favorite == YES")
-
-    if let type = mediaType {
-      let assetType = mapMediaType(type)
-      fetchOptions.predicate = NSPredicate(format: "favorite == YES AND mediaType == %d", assetType.rawValue)
-    }
-
-    applySortOptions(fetchOptions, sort: sort, mediaType: .audio)
-
-    let results = PHAsset.fetchAssets(with: fetchOptions)
+    let types = mediaType != nil ? [mediaType!] : ["audio", "video", "image", "document"]
     var items: [[String: Any?]] = []
 
-    results.enumerateObjects { asset, _, _ in
-      switch asset.mediaType {
-      case .audio:
-        let metadata = self.getAudioMetadata(for: asset)
-        items.append(self.mapAudioAsset(asset, metadata: metadata))
-      case .video:
-        items.append(self.mapVideoAsset(asset))
-      case .image:
-        let metadata = self.getImageMetadata(for: asset)
-        items.append(self.mapImageAsset(asset, metadata: metadata))
-      default:
-        break
+    func collect(_ type: PHAssetMediaType) {
+      let fetchOptions = PHFetchOptions()
+      fetchOptions.predicate = NSPredicate(format: "favorite == YES")
+      let results = PHAsset.fetchAssets(with: type, options: fetchOptions)
+      results.enumerateObjects { asset, _, _ in
+        switch asset.mediaType {
+        case .audio:
+          let metadata = self.getAudioMetadata(for: asset)
+          items.append(self.mapAudioAsset(asset, metadata: metadata))
+        case .video:
+          items.append(self.mapVideoAsset(asset))
+        case .image:
+          let metadata = self.getImageMetadata(for: asset)
+          items.append(self.mapImageAsset(asset, metadata: metadata))
+        default:
+          break
+        }
       }
     }
 
-    return applyPagination(items, pagination: pagination)
+    if types.contains("audio") { collect(.audio) }
+    if types.contains("video") { collect(.video) }
+    if types.contains("image") { collect(.image) }
+    // Documents in the app's Documents folder have no favorite flag (all false),
+    // so no document items are returned here.
+
+    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
   }
 
   // MARK: - Largest Files
 
   func getLargestFiles(mediaType: String?, limit: Int?) -> [[String: Any?]] {
     let actualLimit = limit ?? 50
-    let fetchOptions = PHFetchOptions()
+    let types = mediaType != nil ? [mediaType!] : ["audio", "video", "image", "document"]
+    var items: [[String: Any?]] = []
 
-    if let type = mediaType {
-      let assetType = mapMediaType(type)
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d", assetType.rawValue)
-    }
-
-    let results = PHAsset.fetchAssets(with: fetchOptions)
-    var items: [(Double, [String: Any?])] = []
-
-    results.enumerateObjects { asset, _, _ in
-      let size = self.getAssetFileSize(asset)
-      var item: [String: Any?]
-
-      switch asset.mediaType {
-      case .audio:
+    if types.contains("audio") {
+      let results = PHAsset.fetchAssets(with: .audio, options: nil)
+      results.enumerateObjects { asset, _, _ in
         let metadata = self.getAudioMetadata(for: asset)
-        item = self.mapAudioAsset(asset, metadata: metadata)
-      case .video:
-        item = self.mapVideoAsset(asset)
-      case .image:
-        let metadata = self.getImageMetadata(for: asset)
-        item = self.mapImageAsset(asset, metadata: metadata)
-      default:
-        return
+        items.append(self.mapAudioAsset(asset, metadata: metadata))
       }
-
-      items.append((size, item))
+    }
+    if types.contains("video") {
+      let results = PHAsset.fetchAssets(with: .video, options: nil)
+      results.enumerateObjects { asset, _, _ in items.append(self.mapVideoAsset(asset)) }
+    }
+    if types.contains("image") {
+      let results = PHAsset.fetchAssets(with: .image, options: nil)
+      results.enumerateObjects { asset, _, _ in
+        let metadata = self.getImageMetadata(for: asset)
+        items.append(self.mapImageAsset(asset, metadata: metadata))
+      }
+    }
+    if types.contains("document") {
+      items.append(contentsOf: scanDocumentItems())
     }
 
-    return Array(items.sorted { $0.0 > $1.0 }
-      .prefix(actualLimit)
-      .map { $0.1 })
+    let sizeSort: [String: Any?] = ["field": "fileSize", "order": "desc"]
+    let sorted = applySorting(items, sort: sizeSort)
+    return Array(sorted.prefix(actualLimit))
   }
 
   // MARK: - Duplicates
 
   func getDuplicates(mediaType: String?) -> [[String: Any?]] {
-    let fetchOptions = PHFetchOptions()
-    if let type = mediaType {
-      let assetType = mapMediaType(type)
-      fetchOptions.predicate = NSPredicate(format: "mediaType == %d", assetType.rawValue)
-    }
+    // Same type coverage as Android: audio, video, image (no documents).
+    let types = mediaType != nil ? [mediaType!] : ["audio", "video", "image"]
+    var bySize: [Int64: [URL]] = [:]
 
-    let results = PHAsset.fetchAssets(with: fetchOptions)
-    var sizeGroups: [Double: [(String, PHAsset)]] = [:]
-
-    results.enumerateObjects { asset, _, _ in
-      let size = self.getAssetFileSize(asset)
-      if size > 0 {
-        if sizeGroups[size] == nil {
-          sizeGroups[size] = []
-        }
-        sizeGroups[size]!.append((asset.localIdentifier, asset))
+    func addAssets(_ type: PHAssetMediaType) {
+      let results = PHAsset.fetchAssets(with: type, options: nil)
+      results.enumerateObjects { asset, _, _ in
+        let size = self.getAssetFileSize(asset)
+        guard size > 0, let url = self.syncAssetFileURL(for: asset) else { return }
+        bySize[Int64(size), default: []].append(url)
       }
     }
 
-    var duplicates: [[String: Any?]] = []
+    if types.contains("audio") { addAssets(.audio) }
+    if types.contains("video") { addAssets(.video) }
+    if types.contains("image") { addAssets(.image) }
+    if types.contains("document") {
+      // Documents are not part of duplicate detection on Android either.
+      return []
+    }
 
-    for (_, group) in sizeGroups where group.count >= 1 {
-      if group.count >= 2 {
-        let hash = group[0].0
+    var duplicates: [[String: Any?]] = []
+    for (size, urls) in bySize where urls.count >= 2 {
+      var byHash: [String: Int] = [:]
+      for url in urls {
+        guard let hash = md5File(url) else { continue }
+        byHash[hash, default: 0] += 1
+      }
+      for (hash, count) in byHash where count >= 2 {
         duplicates.append([
           "fileHash": hash,
-          "count": group.count,
-          "items": [],
-          "totalSize": Double(group.count) * Double(group[0].1)
+          "count": count,
+          "totalSize": Double(size) * Double(count)
         ])
       }
     }
 
-    return duplicates
+    return duplicates.sorted {
+      ($0["count"] as? Int ?? 0) > ($1["count"] as? Int ?? 0)
+    }
+  }
+
+  private func md5File(_ url: URL) -> String? {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer {
+      if #available(iOS 13.4, *) { try? handle.close() }
+      else { handle.closeFile() }
+    }
+    var hasher = Insecure.MD5()
+    while true {
+      let data: Data?
+      if #available(iOS 13.4, *) {
+        data = try? handle.read(upToCount: 64 * 1024)
+      } else {
+        data = handle.readData(ofLength: 64 * 1024)
+      }
+      guard let chunk = data, !chunk.isEmpty else { break }
+      hasher.update(data: chunk)
+    }
+    let digest = hasher.finalize()
+    return digest.map { String(format: "%02x", $0) }.joined()
   }
 
   // MARK: - Statistics
@@ -761,12 +1141,15 @@ class MediaStoreRepository {
       totalDuration += asset.duration
     }
 
+    let documents = scanDocumentItems()
+    let documentSize = documents.reduce(0.0) { $0 + ((($1["size"] as? NSNumber)?.doubleValue) ?? 0) }
+
     return [
       "totalAudio": audioResult.count,
       "totalVideo": videoResult.count,
       "totalImages": imageResult.count,
-      "totalDocuments": 0,
-      "totalSize": calculateTotalSize(assets: audioResult) + calculateTotalSize(assets: videoResult) + calculateTotalSize(assets: imageResult),
+      "totalDocuments": documents.count,
+      "totalSize": calculateTotalSize(assets: audioResult) + calculateTotalSize(assets: videoResult) + calculateTotalSize(assets: imageResult) + documentSize,
       "totalDuration": totalDuration * 1000
     ]
   }
@@ -846,20 +1229,21 @@ class MediaStoreRepository {
     if let resource = resources.first {
       uri = resource.originalFilename
     }
+    let album = metadata?["album"] as? String ?? ""
 
     return [
       "id": asset.localIdentifier,
       "uri": uri ?? "",
-      "title": filename(for: asset),
+      "title": metadata?["title"] as? String ?? filename(for: asset),
       "artist": metadata?["artist"] as? String ?? "",
-      "album": metadata?["album"] as? String ?? "",
-      "albumId": metadata?["albumId"] as? String ?? "",
+      "album": album,
+      "albumId": album,
       "genre": metadata?["genre"] as? String,
       "duration": Int(asset.duration * 1000),
       "size": getAssetFileSize(asset),
       "trackNumber": metadata?["trackNumber"] as? Int ?? 0,
       "discNumber": metadata?["discNumber"] as? Int ?? 0,
-      "year": asset.creationDate?.year ?? 0,
+      "year": metadata?["year"] as? Int ?? asset.creationDate?.year ?? 0,
       "dateAdded": (asset.creationDate ?? Date()).timeIntervalSince1970 * 1000,
       "dateModified": (asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000,
       "composer": metadata?["composer"] as? String,
@@ -873,8 +1257,8 @@ class MediaStoreRepository {
       "sampleRate": metadata?["sampleRate"] as? Int,
       "channels": metadata?["channels"] as? Int,
       "encoding": nil,
-      "mimeType": metadata?["mimeType"] as? String ?? "",
-      "fileExtension": uri?.pathExtension ?? "",
+      "mimeType": metadata?["mimeType"] as? String ?? getMimeType(for: asset),
+      "fileExtension": ((uri ?? "") as NSString).pathExtension,
       "relativePath": "",
       "displayName": uri ?? "",
       "contentUri": asset.localIdentifier
@@ -887,11 +1271,12 @@ class MediaStoreRepository {
     if let resource = resources.first {
       uri = resource.originalFilename
     }
+    let name = filename(for: asset)
 
     return [
       "id": asset.localIdentifier,
       "uri": uri ?? "",
-      "title": filename(for: asset),
+      "title": name,
       "duration": Int(asset.duration * 1000),
       "width": asset.pixelWidth,
       "height": asset.pixelHeight,
@@ -900,7 +1285,7 @@ class MediaStoreRepository {
       "size": getAssetFileSize(asset),
       "mimeType": getMimeType(for: asset),
       "relativePath": "",
-      "displayName": uri ?? "",
+      "displayName": name,
       "dateAdded": (asset.creationDate ?? Date()).timeIntervalSince1970 * 1000,
       "dateModified": (asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000,
       "resolution": "\(asset.pixelWidth)x\(asset.pixelHeight)",
@@ -914,11 +1299,12 @@ class MediaStoreRepository {
     if let resource = resources.first {
       uri = resource.originalFilename
     }
+    let name = filename(for: asset)
 
     return [
       "id": asset.localIdentifier,
       "uri": uri ?? "",
-      "title": filename(for: asset),
+      "title": name,
       "width": asset.pixelWidth,
       "height": asset.pixelHeight,
       "orientation": metadata?["orientation"] as? Int ?? 0,
@@ -930,42 +1316,148 @@ class MediaStoreRepository {
       "mimeType": getMimeType(for: asset),
       "size": getAssetFileSize(asset),
       "relativePath": "",
-      "displayName": uri ?? "",
+      "displayName": name,
       "dateAdded": (asset.creationDate ?? Date()).timeIntervalSince1970 * 1000,
       "dateModified": (asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000
     ]
   }
 
   private func getAudioMetadata(for asset: PHAsset) -> [String: Any?] {
+    let cacheKey = asset.localIdentifier
+    let modified = (asset.modificationDate ?? Date.distantPast).timeIntervalSince1970
+
+    MediaStoreRepository.cacheLock.lock()
+    let cached = MediaStoreRepository.audioMetadataCache[cacheKey]
+    MediaStoreRepository.cacheLock.unlock()
+    if let cached = cached, cached.modified == modified {
+      return cached.metadata
+    }
+
     var metadata: [String: Any?] = [:]
 
     let resources = PHAssetResource.assetResources(for: asset)
     if let resource = resources.first {
-      metadata["mimeType"] = resource.uniformTypeIdentifier
+      metadata["mimeType"] = mimeTypeFromResource(resource, fallbackPath: resource.originalFilename)
     }
 
+    guard let url = syncAssetFileURL(for: asset) else {
+      MediaStoreRepository.storeAudioMetadataCache(key: cacheKey, modified: modified, metadata: metadata)
+      return metadata
+    }
+    let av = AVURLAsset(url: url)
+    var title: String?; var artist: String?; var album: String?; var albumArtist: String?
+    var genre: String?; var composer: String?; var lyrics: String?
+    var trackNumber: Int?; var discNumber: Int?; var year: Int?
+
+    for item in av.commonMetadata {
+      guard let key = item.commonKey?.rawValue else { continue }
+      let value = item.stringValue
+      switch key {
+      case "title": if title == nil { title = value }
+      case "artist": if artist == nil { artist = value }
+      case "albumName": if album == nil { album = value }
+      case "type": if genre == nil { genre = value }
+      case "creator": if composer == nil { composer = value }
+      default: break
+      }
+    }
+    for format in av.availableMetadataFormats {
+      for item in av.metadata(forFormat: format) {
+        let k = (item.key as? String ?? item.identifier?.rawValue ?? "").uppercased()
+        let v = item.stringValue
+        if k.contains("ALBUMARTIST") || k.contains("ALBUM ARTIST") { if albumArtist == nil { albumArtist = v } }
+        if k.contains("TRACKNUMBER") || k == "TRK" { if trackNumber == nil { trackNumber = parseLeadingInt(v) } }
+        if k.contains("DISCNUMBER") || k == "DISK" { if discNumber == nil { discNumber = parseLeadingInt(v) } }
+        if k.contains("LYRICS") || k.contains("UNSYNCEDLYRICS") { if lyrics == nil { lyrics = v } }
+        if k.contains("DATE") || k.contains("YEAR") { if year == nil { year = parseLeadingInt(v) } }
+      }
+    }
+
+    if let v = title { metadata["title"] = v }
+    if let v = artist { metadata["artist"] = v }
+    if let v = album { metadata["album"] = v }
+    if let v = albumArtist { metadata["albumArtist"] = v }
+    if let v = genre { metadata["genre"] = v }
+    if let v = composer { metadata["composer"] = v }
+    if let v = lyrics { metadata["lyrics"] = v }
+    if let v = trackNumber { metadata["trackNumber"] = v }
+    if let v = discNumber { metadata["discNumber"] = v }
+    if let v = year { metadata["year"] = v }
+
+    for track in av.tracks where track.mediaType == .audio {
+      if let af = track.formatDescriptions.first as? CMFormatDescription {
+        let exts = af.extensions as? [AnyHashable: Any] ?? [:]
+        if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(af)?.pointee {
+          if asbd.mSampleRate > 0 { metadata["sampleRate"] = Int(asbd.mSampleRate) }
+          if asbd.mChannelsPerFrame > 0 { metadata["channels"] = Int(asbd.mChannelsPerFrame) }
+        }
+        if let br = exts[kCMFormatDescriptionExtension_AudioBitRate] as? NSNumber {
+          metadata["bitrate"] = br.intValue
+        }
+      }
+      break
+    }
+    MediaStoreRepository.storeAudioMetadataCache(key: cacheKey, modified: modified, metadata: metadata)
     return metadata
   }
 
-  private func getImageMetadata(for asset: PHAsset) -> [String: Any?] {
+  private func parseLeadingInt(_ value: String?) -> Int? {
+    guard let value = value else { return nil }
+    let digits = value.prefix { $0.isNumber }
+    return Int(digits)
+  }
+
+  private func getImageMetadata(for asset: PHAsset, includeCameraDetails: Bool = false) -> [String: Any?] {
     var metadata: [String: Any?] = [:]
     metadata["latitude"] = asset.location?.coordinate.latitude
     metadata["longitude"] = asset.location?.coordinate.longitude
+    if includeCameraDetails, let url = syncAssetFileURL(for: asset) {
+      let detailed = extractImageMetadata(for: url)
+      if let exif = detailed["exif"] as? [String: Any?] {
+        if let make = exif["make"] as? String { metadata["cameraMake"] = make }
+        if let model = exif["model"] as? String { metadata["cameraModel"] = model }
+        if let orientation = exif["orientation"] as? Int { metadata["orientation"] = orientation }
+        if let lat = exif["gpsLatitude"] as? Double { metadata["latitude"] = lat }
+        if let lon = exif["gpsLongitude"] as? Double { metadata["longitude"] = lon }
+      }
+    }
     return metadata
   }
 
   private func getAudioArtist(for asset: PHAsset) -> String? {
-    return filename(for: asset)
+    return getAudioMetadata(for: asset)["artist"] as? String
   }
 
   private func getAudioGenre(for asset: PHAsset) -> String? {
-    return nil
+    return getAudioMetadata(for: asset)["genre"] as? String
   }
 
   private func getMimeType(for asset: PHAsset) -> String {
     let resources = PHAssetResource.assetResources(for: asset)
     guard let resource = resources.first else { return "" }
-    return resource.uniformTypeIdentifier
+    return mimeTypeFromResource(resource, fallbackPath: resource.originalFilename)
+  }
+
+  private func mimeTypeFromResource(_ resource: PHAssetResource, fallbackPath: String) -> String {
+    let uti = resource.uniformTypeIdentifier.lowercased()
+    switch uti {
+    case "public.mp3": return "audio/mpeg"
+    case "public.mpeg-4-audio", "com.apple.m4a-audio": return "audio/mp4"
+    case "com.microsoft.waveform-audio": return "audio/wav"
+    case "public.aiff-audio": return "audio/aiff"
+    case "org.xiph.flac", "public.flac": return "audio/flac"
+    case "public.aac-audio": return "audio/aac"
+    case "public.mpeg-4": return "video/mp4"
+    case "com.apple.quicktime-movie": return "video/quicktime"
+    case "public.jpeg": return "image/jpeg"
+    case "public.png": return "image/png"
+    case "public.heic", "public.heif": return "image/heic"
+    case "com.compuserve.gif": return "image/gif"
+    case "public.tiff": return "image/tiff"
+    default:
+      let fromExt = mimeTypeFromExtension((fallbackPath as NSString).pathExtension, default: "")
+      return fromExt.isEmpty ? resource.uniformTypeIdentifier : fromExt
+    }
   }
 
   private func getAssetFileSize(_ asset: PHAsset) -> Double {
@@ -1046,18 +1538,32 @@ class MediaStoreRepository {
   private func applySorting(_ items: [[String: Any?]], sort: Any?) -> [[String: Any?]] {
     guard let sortDict = sort as? [String: Any?] else { return items }
 
-    let field = sortDict["field"] as? String ?? "name"
+    let rawField = sortDict["field"] as? String ?? "name"
+    let hasRawField = items.first?.keys.contains(rawField) ?? false
+    let field: String
+    if hasRawField {
+      field = rawField
+    } else if rawField == "fileSize" {
+      field = "size"
+    } else if rawField == "name" {
+      field = "title"
+    } else {
+      field = rawField
+    }
     let ascending = (sortDict["order"] as? String ?? "asc") == "asc"
 
     return items.sorted { a, b in
-      let aVal = a[field] ?? ""
-      let bVal = b[field] ?? ""
+      let aVal: Any? = a[field] ?? nil
+      let bVal: Any? = b[field] ?? nil
 
-      if let aNum = aVal as? Double, let bNum = bVal as? Double {
-        return ascending ? aNum < bNum : aNum > bNum
+      if let aNum = aVal as? NSNumber, let bNum = bVal as? NSNumber {
+        let av = aNum.doubleValue
+        let bv = bNum.doubleValue
+        return ascending ? av < bv : av > bv
       }
       if let aStr = aVal as? String, let bStr = bVal as? String {
-        return ascending ? aStr < bStr : aStr > bStr
+        let order = aStr.localizedCaseInsensitiveCompare(bStr)
+        return ascending ? order == .orderedAscending : order == .orderedDescending
       }
       return false
     }
@@ -1498,20 +2004,31 @@ class MediaStoreRepository {
   }
 
   func createFile(atPath path: String, contents data: Data?, attributes: [FileAttributeKey: Any]? = nil) -> Bool {
-    FileManager.default.createFile(atPath: path, contents: data ?? Data(), attributes: attributes)
+    let parent = (path as NSString).deletingLastPathComponent
+    if !parent.isEmpty { try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true) }
+    let created = FileManager.default.createFile(atPath: path, contents: data ?? Data(), attributes: attributes)
+    MediaStoreRepository.invalidateDocumentCache()
+    return created
   }
 
   func renameItem(atPath oldPath: String, to newPath: String) -> Bool {
+    let parent = (newPath as NSString).deletingLastPathComponent
+    if !parent.isEmpty { try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true) }
+    MediaStoreRepository.invalidateDocumentCache()
     do { try FileManager.default.moveItem(atPath: oldPath, toPath: newPath); return true }
     catch { return false }
   }
 
   func deleteItem(atPath path: String) -> Bool {
+    MediaStoreRepository.invalidateDocumentCache()
     do { try FileManager.default.removeItem(atPath: path); return true }
     catch { return false }
   }
 
   func copyItem(atPath srcPath: String, to dstPath: String) -> Bool {
+    let parent = (dstPath as NSString).deletingLastPathComponent
+    if !parent.isEmpty { try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true) }
+    MediaStoreRepository.invalidateDocumentCache()
     do { try FileManager.default.copyItem(atPath: srcPath, toPath: dstPath); return true }
     catch { return false }
   }
@@ -1562,7 +2079,7 @@ class MediaStoreRepository {
 
   func mimeType(forPath path: String) -> String {
     let ext = (path as NSString).pathExtension.lowercased()
-    return mimeTypeFromExtension(ext)
+    return mimeTypeFromExtension(ext, default: "application/octet-stream")
   }
 
   func fileExtension(forPath path: String) -> String {
@@ -1577,6 +2094,9 @@ class MediaStoreRepository {
   }
 
   func writeFileContents(_ data: Data, toPath path: String, atomically: Bool = true) -> Bool {
+    let parent = (path as NSString).deletingLastPathComponent
+    if !parent.isEmpty { try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true) }
+    MediaStoreRepository.invalidateDocumentCache()
     do { try data.write(to: URL(fileURLWithPath: path), atomically: atomically); return true }
     catch { return false }
   }
@@ -1866,33 +2386,51 @@ class MediaStoreRepository {
     return result
   }
 
-  private func mimeTypeFromExtension(_ ext: String) -> String {
-    switch ext.lowercased() {
-    case "mp3": return "audio/mpeg"
-    case "m4a": return "audio/mp4"
-    case "wav": return "audio/wav"
-    case "aac": return "audio/aac"
-    case "flac": return "audio/flac"
-    case "caf": return "audio/x-caf"
-    case "aiff", "aif": return "audio/aiff"
-    case "mp4", "m4v": return "video/mp4"
-    case "mov": return "video/quicktime"
-    case "jpg", "jpeg": return "image/jpeg"
-    case "png": return "image/png"
-    case "heic": return "image/heic"
-    case "gif": return "image/gif"
-    case "tiff", "tif": return "image/tiff"
-    case "pdf": return "application/pdf"
-    case "txt", "md", "csv", "json": return "text/plain"
-    default: return ""
-    }
+  private static let extensionMimeMap: [String: String] = [
+    "mp3": "audio/mpeg", "m4a": "audio/x-m4a", "wav": "audio/wav",
+    "flac": "audio/flac", "ogg": "audio/ogg", "aac": "audio/aac",
+    "wma": "audio/x-ms-wma", "aiff": "audio/x-aiff", "aif": "audio/x-aiff",
+    "opus": "audio/opus", "caf": "audio/x-caf",
+    "mp4": "video/mp4", "m4v": "video/x-m4v", "mkv": "video/x-matroska",
+    "webm": "video/webm", "avi": "video/x-msvideo", "mov": "video/quicktime",
+    "wmv": "video/x-ms-wmv", "3gp": "video/3gpp", "mpg": "video/mpeg",
+    "mpeg": "video/mpeg", "flv": "video/x-flv", "ts": "video/mp2t",
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+    "webp": "image/webp", "gif": "image/gif", "bmp": "image/bmp",
+    "heic": "image/heic", "heif": "image/heif", "avif": "image/avif",
+    "tiff": "image/tiff", "tif": "image/tiff", "svg": "image/svg+xml",
+    "pdf": "application/pdf", "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt": "application/vnd.ms-powerpoint",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "txt": "text/plain", "epub": "application/epub+zip", "rtf": "application/rtf",
+    "csv": "text/csv", "json": "application/json", "xml": "application/xml",
+    "md": "text/markdown", "html": "text/html", "htm": "text/html",
+    "odt": "application/vnd.oasis.opendocument.text",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+    "odp": "application/vnd.oasis.opendocument.presentation",
+    "odg": "application/vnd.oasis.opendocument.graphics",
+    "tar": "application/x-tar", "gz": "application/gzip",
+    "bz2": "application/x-bzip2", "xz": "application/x-xz", "zst": "application/zstd",
+    "pages": "application/x-iwork-pages-sffpages",
+    "numbers": "application/x-iwork-numbers-sffnumbers",
+    "key": "application/x-iwork-keynote-sffkey",
+    "zip": "application/zip", "rar": "application/x-rar-compressed",
+    "7z": "application/x-7z-compressed"
+  ]
+
+  private func mimeTypeFromExtension(_ ext: String, default defaultValue: String = "") -> String {
+    if let mime = MediaStoreRepository.extensionMimeMap[ext.lowercased()] { return mime }
+    return defaultValue
   }
 
   private func mediaTypeFromExtension(_ ext: String) -> String {
     switch ext.lowercased() {
-    case "mp3", "m4a", "wav", "aac", "flac", "caf", "aiff", "aif", "opus": return "audio"
-    case "mp4", "m4v", "mov", "avi", "wmv": return "video"
-    case "jpg", "jpeg", "png", "heic", "gif", "tiff", "tif", "bmp", "webp": return "image"
+    case "mp3", "m4a", "wav", "aac", "flac", "caf", "aiff", "aif", "opus", "ogg", "wma": return "audio"
+    case "mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm", "3gp", "mpg", "mpeg", "flv", "ts": return "video"
+    case "jpg", "jpeg", "png", "heic", "heif", "gif", "tiff", "tif", "bmp", "webp", "avif", "svg": return "image"
     default: return "document"
     }
   }

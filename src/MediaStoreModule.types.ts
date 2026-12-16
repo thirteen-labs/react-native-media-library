@@ -1,3 +1,5 @@
+import type { DetailedMetadata, ExtractionStatus, MetadataErrorCode } from "./metadata.types";
+
 export interface AudioItem {
   id: string;
   uri: string;
@@ -378,10 +380,10 @@ export interface LibraryQueryResult {
 }
 
 export interface MetadataResult {
-  metadata: Record<string, unknown>;
-  status: "complete" | "partial" | "failed" | "cancelled";
+  metadata: DetailedMetadata;
+  status: ExtractionStatus;
   warnings: string[];
-  errorCode: string | null;
+  errorCode: MetadataErrorCode | null;
 }
 
 export interface ArtworkUriResult {

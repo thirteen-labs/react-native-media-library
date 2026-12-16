@@ -19,7 +19,6 @@ import type {
   MediaStoreStatistics,
   DuplicateItem,
   PermissionStatus,
-  LibraryResult,
   IncrementalChanges,
   MetadataResult,
   ArtworkUriResult,
@@ -77,7 +76,6 @@ export interface Spec extends TurboModule {
   getAlbumArtwork(albumId: string): Promise<string | null>;
   getVideoThumbnail(videoId: string, width: number | null, height: number | null): Promise<string | null>;
   getImageThumbnail(imageId: string, width: number | null, height: number | null): Promise<string | null>;
-  getLibrary(sort: SortOptions | null, filter: FilterOptions | null, pagination: PaginationOptions | null): Promise<LibraryResult>;
   getDetailedMetadata(mediaType: string, id: string): Promise<DetailedMetadata | null>;
   getDetailedMetadataByUri(uri: string): Promise<DetailedMetadata | null>;
   // --- Deep metadata / artwork / diagnostics ---

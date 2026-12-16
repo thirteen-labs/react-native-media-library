@@ -62,7 +62,41 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      # Static check of the JS spec vs Swift/ObjC/Kotlin bridges. Full native
-      # compilation still requires a host app and is not run in this workflow.
+      # Static check of the JS spec vs Swift/ObjC/Kotlin bridges.
       - run: node scripts/check-native.js
 
+  android-compile:
+    name: Android compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK platform
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - name: Compile Kotlin sources
+        working-directory: scripts/ci/android
+        run: gradle :react-native-mediastore:compileDebugKotlin --no-daemon
+
+  ios-compile:
+    name: iOS typecheck
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck Swift sources
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios13.0-simulator \
+            scripts/ci/ReactStub.swift \
+            ios/MediaStorePermissions.swift \
+            ios/MediaStoreObserver.swift \
+            ios/MediaStoreRepository.swift \
+            ios/MediaStoreModule.swift
