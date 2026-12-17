@@ -256,6 +256,25 @@ export interface PermissionStatus {
   audio: boolean;
   video: boolean;
   images: boolean;
+  /** iOS only: "authorized", "limited", "denied", "restricted", "notDetermined", or "unknown". */
+  status?: string;
+  /** iOS only: true when Photo Library access is limited. */
+  limited?: boolean;
+}
+
+/** Normalized gain source. R128 wins over ReplayGain 1.0 when both exist. */
+export type ReplayGainSource = "r128" | "replaygain";
+
+/** Which gain to apply during playback. */
+export type ReplayGainMode = "track" | "album" | "off";
+
+/** Loudness gain tags for one audio file. Gains are dB floats, peaks are linear. */
+export interface ReplayGain {
+  trackGain: number | null;
+  albumGain: number | null;
+  trackPeak: number | null;
+  albumPeak: number | null;
+  source: ReplayGainSource | null;
 }
 
 export type ErrorCode =
@@ -331,11 +350,19 @@ export interface FolderStatistics {
   averageFileSize: number;
 }
 
+export type IncrementalItem = AudioItem | VideoItem | ImageItem | DocumentItem;
+
 export interface IncrementalChanges {
   added: number;
   modified: number;
   removed: number;
   timestamp: number;
+  /** Items added since the last refresh. */
+  addedItems?: IncrementalItem[];
+  /** Items modified since the last refresh. */
+  modifiedItems?: IncrementalItem[];
+  /** IDs of items removed since the last refresh. */
+  removedIds?: string[];
 }
 
 export interface MetadataPlugin {

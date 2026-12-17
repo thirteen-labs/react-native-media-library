@@ -1,8 +1,12 @@
 # Metadata Architecture — react-native-mediastore
 
-**Target version:** v2.1.4 → v2.2
-**Status:** Design specification
-**Last updated:** 2026-08-17
+**Target version:** v4.0.x
+**Status:** Architecture reference
+**Last updated:** 2026-12-17
+
+> Note: some sections below describe earlier design ideas and old build errors.
+> They are kept for context. For the current API and platform status, see
+> `README.md` and `ROADMAP.md`.
 
 ---
 

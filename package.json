@@ -1,6 +1,6 @@
 {
   "name": "@obsidian_north/react-native-mediastore",
-  "version": "3.6.3",
+  "version": "4.0.1",
   "description": "Universal high-performance media indexing library for Android (MediaStore) and iOS (Photos Framework)",
   "main": "build/index.js",
   "module": "build/index.js",
@@ -37,6 +37,9 @@
   },
   "author": "cadmus_labs",
   "homepage": "https://github.com/thirteen-labs/react-native-media-library",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc --project tsconfig.json",
     "clean": "rimraf build",

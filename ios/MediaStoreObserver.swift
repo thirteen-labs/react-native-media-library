@@ -1,5 +1,6 @@
 import Photos
 import UIKit
+import Darwin
 
 class MediaStoreObserver: NSObject, PHPhotoLibraryChangeObserver {
   static let shared = MediaStoreObserver()
@@ -8,10 +9,12 @@ class MediaStoreObserver: NSObject, PHPhotoLibraryChangeObserver {
   private var fetchResults: [PHFetchResult<PHAsset>] = []
   private var isListening = false
 
-  // Documents folder watcher: a short poll that diffs file states. iOS has no
-  // system API to watch the app's Documents folder recursively.
+  // Documents folder watcher: DispatchSource vnode listeners on the Documents
+  // folder, its subfolders, and supported document files. A change triggers a
+  // rescan and a diff, so document events arrive without polling.
   private var documentStates: [String: String] = [:]
-  private var documentTimer: DispatchSourceTimer?
+  private var watchSources: [String: DispatchSourceFileSystemObject] = [:]
+  private var pendingDocumentScan: DispatchWorkItem?
   private let documentQueue = DispatchQueue(label: "com.obsidian_north.mediastore.documents", qos: .utility)
   private var foregroundObserver: NSObjectProtocol?
 
@@ -26,17 +29,17 @@ class MediaStoreObserver: NSObject, PHPhotoLibraryChangeObserver {
       PHAsset.fetchAssets(with: .image, options: nil),
     ]
     PHPhotoLibrary.shared().register(self)
-    startDocumentWatcher()
     isListening = true
+    startDocumentWatcher()
   }
 
   func stopListening() {
     guard isListening else { return }
+    isListening = false
     PHPhotoLibrary.shared().unregisterChangeObserver(self)
     stopDocumentWatcher()
     onChange = nil
     fetchResults = []
-    isListening = false
   }
 
   func photoLibraryDidChange(_ changeInstance: PHChange) {
@@ -84,32 +87,41 @@ class MediaStoreObserver: NSObject, PHPhotoLibraryChangeObserver {
   // MARK: - Documents folder watcher
 
   private func startDocumentWatcher() {
-    documentStates = snapshotDocumentStates()
-    let timer = DispatchSource.makeTimerSource(queue: documentQueue)
-    timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
-    timer.setEventHandler { [weak self] in
-      self?.checkDocuments()
+    documentQueue.async { [weak self] in
+      guard let self = self, self.isListening else { return }
+      self.documentStates = self.snapshotDocumentStates()
+      self.refreshWatchSources()
     }
-    timer.resume()
-    documentTimer = timer
 
     foregroundObserver = NotificationCenter.default.addObserver(
       forName: UIApplication.willEnterForegroundNotification,
       object: nil,
       queue: nil
     ) { [weak self] _ in
-      self?.checkDocuments()
+      guard let self = self else { return }
+      self.documentQueue.async { [weak self] in
+        guard let self = self, self.isListening else { return }
+        self.checkDocuments()
+        self.refreshWatchSources()
+      }
     }
   }
 
   private func stopDocumentWatcher() {
-    documentTimer?.cancel()
-    documentTimer = nil
     if let token = foregroundObserver {
       NotificationCenter.default.removeObserver(token)
       foregroundObserver = nil
     }
-    documentStates = [:]
+    documentQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.pendingDocumentScan?.cancel()
+      self.pendingDocumentScan = nil
+      for (_, source) in self.watchSources {
+        source.cancel()
+      }
+      self.watchSources.removeAll()
+      self.documentStates = [:]
+    }
   }
 
   /// Scan the Documents folder fresh and map each path to "modified|size".
@@ -122,6 +134,70 @@ class MediaStoreObserver: NSObject, PHPhotoLibraryChangeObserver {
       states[path] = "\(modified)|\(size)"
     }
     return states
+  }
+
+  /// Watch the Documents root, its subfolders, and supported document files.
+  private func refreshWatchSources() {
+    guard isListening else { return }
+    let fm = FileManager.default
+    guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    var currentPaths: Set<String> = []
+
+    func addWatch(_ url: URL) {
+      let path = url.standardizedFileURL.path
+      currentPaths.insert(path)
+      if self.watchSources[path] != nil { return }
+      let fd = open(path, O_EVTONLY)
+      guard fd >= 0 else { return }
+      let source = DispatchSource.makeFileSystemObjectSource(
+        fileDescriptor: fd,
+        eventMask: [.write, .delete, .rename, .extend, .attrib],
+        queue: self.documentQueue
+      )
+      source.setEventHandler { [weak self] in
+        self?.scheduleDocumentScan()
+      }
+      source.setCancelHandler {
+        _ = close(fd)
+      }
+      self.watchSources[path] = source
+      source.resume()
+    }
+
+    addWatch(docsURL)
+    let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey]
+    if let enumerator = fm.enumerator(at: docsURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) {
+      for case let url as URL in enumerator {
+        let values = try? url.resourceValues(forKeys: Set(keys))
+        if values?.isDirectory == true {
+          addWatch(url)
+        } else if values?.isRegularFile == true {
+          let ext = url.pathExtension.lowercased()
+          if MediaStoreRepository.documentExtensionToMime[ext] != nil {
+            addWatch(url)
+          }
+        }
+      }
+    }
+
+    let stale = Array(watchSources.keys).filter { !currentPaths.contains($0) }
+    for path in stale {
+      watchSources[path]?.cancel()
+      watchSources.removeValue(forKey: path)
+    }
+  }
+
+  private func scheduleDocumentScan() {
+    pendingDocumentScan?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      self.pendingDocumentScan = nil
+      guard self.isListening else { return }
+      self.checkDocuments()
+      self.refreshWatchSources()
+    }
+    pendingDocumentScan = work
+    documentQueue.asyncAfter(deadline: .now() + 0.1, execute: work)
   }
 
   private func checkDocuments() {

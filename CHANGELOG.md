@@ -1,5 +1,34 @@
 # Changelog
 
+## 4.0.1 (2026-12-17)
+
+### Chores
+
+- Reverted the `thirteen-labs` package rebrand. The npm scope, author, Android package/namespace, iOS dispatch queue labels, import paths, and documentation are back to `obsidian_north`.
+- Synced version metadata to `4.0.1` across `package.json`, `package-lock.json`, and the Android Gradle fallbacks.
+
+## 4.0.0 (2026-12-17)
+
+### Breaking Changes
+
+- **Removed the vNext audio metadata and artwork API from the JavaScript surface.** Removed functions: `getAudioMetadata`, `getAudioMetadataBatch`, `extractArtwork`, `saveArtwork`, `getCapabilities`. Removed `src/audioMetadata.types.ts` with these types and helpers: `MediaStoreAudioMetadata`, `MediaStoreArtwork`, `MediaStoreReplayGain`, `MediaStoreCapabilities`, `ArtworkSaveOptions`, `ArtworkSaveFormat`, `DEFAULT_ARTWORK_SAVE_OPTIONS`, `r128RawToDb`, `parseReplayGainDb`, `parseReplayGainPeak`, `parseGainTagsFromHead`. Use `getMetadata()`, `getDetailedMetadata()`, `getDetailedMetadataByUri()`, and `inspectMetadata()` instead. The native methods stay in the Android and iOS code. See `ROADMAP.md` for a future re-release. Loudness gain stays available as a small separate API: `getReplayGain()`, `getPlaybackGainDb()`, `resolveReplayGainDb()`, and the `ReplayGain`, `ReplayGainMode`, `ReplayGainSource` types.
+- Removed `__tests__/vnext.test.ts` (it covered removed exports).
+
+### Features
+
+- **Loudness gain is still available.** Added a small loudness-only API: `getReplayGain(uri)` returns the R128 / ReplayGain tags, `getPlaybackGainDb(uri, mode?, preampDb?)` returns the gain to apply in dB, and `resolveReplayGainDb(replayGain, mode?, preampDb?)` resolves a saved value. New native `getReplayGain` methods scan only the gain tags on Android (`ReplayGainReader`) and iOS (`readReplayGainTags`). This does not restore the rest of the vNext API. The new Swift and Kotlin methods were not compiled or tested on a device.
+- **File-system helpers now work on Android.** Removed the iOS-only JS guard and the `UNSUPPORTED_ON_PLATFORM` error code from `src/index.ts`. The 14 helpers (`fileExists`, `readDirectory`, `readDirectoryRecursive`, `fileSize`, `createFile`, `renameFile`, `deleteFile`, `copyFile`, `moveFile`, `getDirectoryStatistics`, `getMimeType`, `getFileExtension`, `readFileContents`, `writeFileContents`) now call the native Android code. Android fixes: `deleteFile` deletes a folder with its contents, `createFile` and `copyFile` return the path, `renameFile` creates missing parent folders, `copyFile` streams the file, `getFileExtension` returns lowercase, and `getDirectoryStatistics` uses the same byte-size histogram thresholds as iOS.
+- **`getPathByUri()` now works on Android.** The JS guard no longer rejects it on Android. The native Android lookup now parses the media `content://` URI (audio, video, images, files/downloads) and queries by item ID instead of reading the first row. It also accepts `file://` URIs and existing paths, and returns `null` when the path is not available.
+- **`refreshIncremental()` returns changed items on both platforms.** `IncrementalChanges` adds optional `addedItems`, `modifiedItems`, and `removedIds` fields. Removed items are reported as IDs only. iOS no longer keeps removed document paths in its known set, so each removal is counted once.
+- **iOS Documents events are live.** The 2-second poll is replaced by `DispatchSource` file-system watchers on the Documents folder, its subfolders, and supported files. A foreground rescan remains as a safety net.
+- **Metadata cancellation works on iOS.** `getMetadata()`, `getDetailedMetadata*()`, and `inspectMetadata()` register a job while they run. `cancelMetadataExtraction(jobIdOrUri)` and `cancelAllMetadataExtraction()` now return `true` when a job is cancelled, and the cancelled call resolves with status `cancelled` and error code `CANCELLED`.
+
+### Chores
+
+- **iOS: completed the limited or missing query APIs.** `getPlaylists()` now reads `.m3u`, `.m3u8`, and `.pls` files from the app's Documents folder instead of returning `[]`. `getFolders()` and `getFolderStatistics()` now include the Documents root (`path: "/"`). `getByUri()` now also matches an item's `uri` file name (case-insensitive) and document relative paths or file names. `getById("document", id)` and `getDetailedMetadata("document", id)` accept relative paths and file names. The `getDocuments` platform note now states that the Documents folder can be shown in the Files app with Info.plist file sharing.
+- README: removed the vNext sections, fixed the iOS documents text, added an iOS Info.plist note, added a migration section, and documented the Android and iOS file helper path rules.
+- Bumped version to 4.0.0.
+
 ## 3.6.2 (2026-11-28)
 
 > 3.6.1 was never published to npm. Its fixes ship in 3.6.2 together with the items below.

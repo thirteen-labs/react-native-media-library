@@ -19,6 +19,7 @@ import type {
   MediaStoreStatistics,
   DuplicateItem,
   PermissionStatus,
+  ReplayGain,
   IncrementalChanges,
   MetadataResult,
   ArtworkUriResult,
@@ -26,7 +27,6 @@ import type {
   MetadataInspectionResult,
 } from "./MediaStoreModule.types";
 import type { DetailedMetadata, MetadataOptions } from "./metadata.types";
-import type { ArtworkSaveOptions, MediaStoreArtwork, MediaStoreAudioMetadata, MediaStoreCapabilities } from "./audioMetadata.types";
 
 export interface Spec extends TurboModule {
   getAudio(sort: SortOptions | null, filter: FilterOptions | null, pagination: PaginationOptions | null): Promise<AudioItem[]>;
@@ -51,6 +51,7 @@ export interface Spec extends TurboModule {
   refreshIncremental(lastTimestamp: number | null): Promise<IncrementalChanges>;
   getLastRefreshTimestamp(): Promise<number>;
   getPathByUri(uri: string): Promise<string | null>;
+  getReplayGain?(uri: string): Promise<ReplayGain | null>;
   // File System Operations
   fileExists(filePath: string): Promise<boolean>;
   readDirectory(dirPath: string): Promise<Array<{name: string, path: string, isDirectory: boolean}>>;
@@ -85,12 +86,6 @@ export interface Spec extends TurboModule {
   inspectMetadata(uri: string): Promise<MetadataInspectionResult>;
   cancelMetadataExtraction(jobId: string): Promise<boolean>;
   cancelAllMetadataExtraction(): Promise<boolean>;
-  // --- vNext: unified audio metadata + artwork engine ---
-  getAudioMetadata?(uri: string): Promise<MediaStoreAudioMetadata | null>;
-  getAudioMetadataBatch?(uris: string[]): Promise<(MediaStoreAudioMetadata | null)[]>;
-  extractArtwork?(uri: string): Promise<MediaStoreArtwork | null>;
-  saveArtwork?(sourceUri: string, destUri: string | null, options: ArtworkSaveOptions | null): Promise<MediaStoreArtwork | null>;
-  getCapabilities?(): Promise<MediaStoreCapabilities>;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }

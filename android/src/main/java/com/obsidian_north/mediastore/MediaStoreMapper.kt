@@ -37,7 +37,7 @@ class MediaStoreMapper {
       dateModified = CursorUtils.getLong(cursor, MediaStore.Audio.Media.DATE_MODIFIED) * 1000L
       composer = CursorUtils.getStringOrNull(cursor, MediaStore.Audio.Media.COMPOSER)
       albumArtist = CursorUtils.getStringOrNull(cursor, MediaStore.Audio.Media.ALBUM_ARTIST)
-      isFavorite = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) CursorUtils.getInt(cursor, MediaStore.Audio.Media.IS_FAVORITE) == 1 else false
+      isFavorite = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) CursorUtils.getInt(cursor, MediaStore.Audio.Media.IS_FAVORITE) == 1 else false
       bookmark = CursorUtils.getLong(cursor, MediaStore.Audio.Media.BOOKMARK)
       bitrate = CursorUtils.getIntOrNull(cursor, MediaStore.Audio.Media.BITRATE)
       writer = CursorUtils.getStringOrNull(cursor, MediaStore.Audio.Media.WRITER)

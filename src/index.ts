@@ -1,5 +1,5 @@
 import React from "react";
-import { NativeEventEmitter, Platform } from "react-native";
+import { NativeEventEmitter } from "react-native";
 import NativeModule from "./MediaStoreModule";
 import type {
   AudioItem,
@@ -20,6 +20,9 @@ import type {
   DuplicateItem,
   MediaChangeEvent,
   PermissionStatus,
+  ReplayGain,
+  ReplayGainMode,
+  ReplayGainSource,
   MediaStoreError,
   LibraryResult,
   ArtworkResult,
@@ -27,6 +30,7 @@ import type {
   SizeHistogram,
   FolderStatistics,
   IncrementalChanges,
+  IncrementalItem,
   MetadataPlugin,
   LibraryQueryOptions,
   LibraryQueryResult,
@@ -56,24 +60,6 @@ import type {
   ArtworkBytesResult,
   MetadataInspectionResult,
 } from "./MediaStoreModule.types";
-import type {
-  ArtworkSaveFormat,
-  ArtworkSaveOptions,
-  MediaStoreArtwork,
-  MediaStoreAudioMetadata,
-  MediaStoreCapabilities,
-  MediaStoreReplayGain,
-  ReplayGainMode,
-  ReplayGainSource,
-} from "./audioMetadata.types";
-import {
-  DEFAULT_ARTWORK_SAVE_OPTIONS,
-  parseGainTagsFromHead,
-  parseReplayGainDb,
-  parseReplayGainPeak,
-  r128RawToDb,
-  resolveReplayGainDb,
-} from "./audioMetadata.types";
 
 export type {
   AudioItem,
@@ -94,6 +80,9 @@ export type {
   DuplicateItem,
   MediaChangeEvent,
   PermissionStatus,
+  ReplayGain,
+  ReplayGainMode,
+  ReplayGainSource,
   MediaStoreError,
   LibraryResult,
   ArtworkResult,
@@ -101,6 +90,7 @@ export type {
   SizeHistogram,
   FolderStatistics,
   IncrementalChanges,
+  IncrementalItem,
   MetadataPlugin,
   LibraryQueryOptions,
   LibraryQueryResult,
@@ -128,26 +118,6 @@ export type {
   ArtworkUriResult,
   ArtworkBytesResult,
   MetadataInspectionResult,
-};
-
-export type {
-  ArtworkSaveFormat,
-  ArtworkSaveOptions,
-  MediaStoreArtwork,
-  MediaStoreAudioMetadata,
-  MediaStoreCapabilities,
-  MediaStoreReplayGain,
-  ReplayGainMode,
-  ReplayGainSource,
-};
-
-export {
-  DEFAULT_ARTWORK_SAVE_OPTIONS,
-  parseGainTagsFromHead,
-  parseReplayGainDb,
-  parseReplayGainPeak,
-  r128RawToDb,
-  resolveReplayGainDb,
 };
 
 export { SortOrder, SortField } from "./MediaStoreModule.types";
@@ -237,6 +207,12 @@ export async function getGenres(
   return NativeModule.getGenres(sort ?? null, pagination ?? null);
 }
 
+/**
+ * Fetch playlists.
+ *
+ * Android reads MediaStore playlists. iOS reads `.m3u`, `.m3u8`, and `.pls`
+ * files from the app's Documents folder.
+ */
 export async function getPlaylists(
   sort?: SortOptions,
   pagination?: PaginationOptions
@@ -248,7 +224,8 @@ export async function getPlaylists(
  * Group files into folders by `relativePath`.
  *
  * Android groups all indexed files. iOS has no filesystem folders for Photos
- * media, so iOS groups the document files in the app's Documents folder.
+ * media, so iOS groups the document files in the app's Documents folder. Files
+ * in the Documents root use `path: "/"` on iOS.
  */
 export async function getFolders(
   sort?: SortOptions,
@@ -278,6 +255,12 @@ export async function search(
   };
 }
 
+/**
+ * Look up an item by ID.
+ *
+ * Android uses MediaStore IDs. iOS uses `PHAsset` local identifiers for media
+ * and file paths for documents.
+ */
 export async function getById(
   mediaType: "audio" | "video" | "image" | "document",
   id: string
@@ -288,6 +271,12 @@ export async function getById(
   return items[0] ?? null;
 }
 
+/**
+ * Look up an item by URI.
+ *
+ * Android uses a content URI. iOS accepts a `PHAsset` local identifier, an
+ * item's `uri` file name, or a document path, name, or `file://` URL.
+ */
 export async function getByUri(uri: string): Promise<AudioItem | VideoItem | ImageItem | DocumentItem | null> {
   const result = await NativeModule.getByUri(uri);
   if (!result) return null;
@@ -342,236 +331,6 @@ export async function inspectMetadata(
   uri: string
 ): Promise<MetadataInspectionResult> {
   return NativeModule.inspectMetadata(uri);
-}
-
-// ---------------------------------------------------------------------------
-// vNext: unified audio metadata + artwork engine
-// (replaces `@missingcore` saveArtwork / getR128Gain)
-// ---------------------------------------------------------------------------
-
-const VNEXT_CAPABILITIES_FALLBACK: MediaStoreCapabilities = {
-  platform: Platform.OS === "ios" ? "ios" : "android",
-  metadata: true,
-  artwork: false,
-  replayGain: false,
-  r128: false,
-  batchMetadata: false,
-  mediaStore: true,
-  photosLibrary: Platform.OS === "ios",
-};
-
-function normalizeAudioMetadata(value: unknown, uri: string): MediaStoreAudioMetadata | null {
-  if (value == null) return null;
-  const raw = value as Record<string, unknown>;
-  const replayGainRaw = raw.replayGain as Record<string, unknown> | null | undefined;
-  const artworkRaw = raw.artwork as Record<string, unknown> | null | undefined;
-  const numOrNull = (v: unknown): number | null =>
-    typeof v === "number" && Number.isFinite(v) ? v : null;
-  const strOrNull = (v: unknown): string | null =>
-    typeof v === "string" ? v : v == null ? null : String(v);
-  return {
-    uri: typeof raw.uri === "string" ? raw.uri : uri,
-    title: strOrNull(raw.title),
-    artist: strOrNull(raw.artist),
-    album: strOrNull(raw.album),
-    albumArtist: strOrNull(raw.albumArtist),
-    genre: strOrNull(raw.genre),
-    year: numOrNull(raw.year),
-    trackNumber: numOrNull(raw.trackNumber),
-    discNumber: numOrNull(raw.discNumber),
-    duration: numOrNull(raw.duration),
-    bitrate: numOrNull(raw.bitrate),
-    sampleRate: numOrNull(raw.sampleRate),
-    channels: numOrNull(raw.channels),
-    composer: strOrNull(raw.composer),
-    comment: strOrNull((raw as Record<string, unknown>).comment),
-    artwork:
-      artworkRaw == null
-        ? null
-        : {
-            uri: typeof artworkRaw.uri === "string" ? (artworkRaw.uri as string) : uri,
-            mimeType: strOrNull(artworkRaw.mimeType),
-            width: numOrNull(artworkRaw.width),
-            height: numOrNull(artworkRaw.height),
-            size: numOrNull(artworkRaw.size),
-          },
-    replayGain:
-      replayGainRaw == null
-        ? null
-        : {
-            trackGain: numOrNull(replayGainRaw.trackGain),
-            albumGain: numOrNull(replayGainRaw.albumGain),
-            trackPeak: numOrNull(replayGainRaw.trackPeak),
-            albumPeak: numOrNull(replayGainRaw.albumPeak),
-            source:
-              replayGainRaw.source === "r128" || replayGainRaw.source === "replaygain"
-                ? replayGainRaw.source
-                : null,
-          },
-  };
-}
-
-/**
- * Unified per-file metadata. Native layer owns tag reading + R128/Q8.8
- * normalization, so callers just use `metadata.replayGain?.trackGain`.
- */
-export async function getAudioMetadata(uri: string): Promise<MediaStoreAudioMetadata | null> {
-  const fn = NativeModule.getAudioMetadata;
-  if (typeof fn !== "function") {
-    const detailed = await getDetailedMetadataByUri(uri);
-    if (detailed == null) return null;
-    const audio = (detailed.audio ?? {}) as Record<string, unknown>;
-    return normalizeAudioMetadata(
-      {
-        uri,
-        title: audio.title ?? null,
-        artist: audio.artist ?? null,
-        album: audio.album ?? null,
-        albumArtist: audio.albumArtist ?? null,
-        genre: audio.genre ?? null,
-        year: audio.year ?? null,
-        trackNumber: audio.trackNumber ?? null,
-        discNumber: audio.discNumber ?? null,
-        duration:
-          detailed.durationMs != null ? Math.round(Number(detailed.durationMs)) : null,
-        bitrate: audio.bitrate ?? null,
-        sampleRate: audio.sampleRate ?? null,
-        channels: audio.channels ?? null,
-        composer: audio.composer ?? null,
-        comment: null,
-        artwork: detailed.artwork
-          ? {
-              uri: (detailed.artwork as { uri?: string }).uri ?? uri,
-              mimeType: null,
-              width: null,
-              height: null,
-              size: null,
-            }
-          : null,
-        replayGain: null,
-      },
-      uri
-    );
-  }
-  return normalizeAudioMetadata(await fn.call(NativeModule, uri), uri);
-}
-
-/** Batch variant for library scans — one bridge hop instead of N. */
-export async function getAudioMetadataBatch(
-  uris: string[]
-): Promise<(MediaStoreAudioMetadata | null)[]> {
-  const fn = NativeModule.getAudioMetadataBatch;
-  if (typeof fn !== "function") {
-    const out: (MediaStoreAudioMetadata | null)[] = [];
-    for (const uri of uris) out.push(await getAudioMetadata(uri));
-    return out;
-  }
-  const results = await fn.call(NativeModule, uris);
-  return (results ?? []).map((r: unknown, i: number) =>
-    normalizeAudioMetadata(r, uris[i] ?? "")
-  );
-}
-
-/** Extract embedded artwork to a cache file usable by `<Image>`. */
-export async function extractArtwork(audioUri: string): Promise<MediaStoreArtwork | null> {
-  const fn = NativeModule.extractArtwork;
-  if (typeof fn !== "function") return null;
-  const raw = (await fn.call(NativeModule, audioUri)) as Record<string, unknown> | null;
-  if (raw == null) return null;
-  return {
-    uri: typeof raw.uri === "string" ? raw.uri : audioUri,
-    mimeType: typeof raw.mimeType === "string" ? raw.mimeType : null,
-    width: typeof raw.width === "number" ? raw.width : null,
-    height: typeof raw.height === "number" ? raw.height : null,
-    size: typeof raw.size === "number" ? raw.size : null,
-  };
-}
-
-export type SaveArtworkArgs =
-  | [sourceUri: string, options?: ArtworkSaveOptions]
-  | [sourceUri: string, destUri: string | null, options?: ArtworkSaveOptions];
-
-/**
- * Persist artwork with format preservation by default
- * (`{ preserveFormat: true }`), avoiding lossy JPEG 0.85 recompression
- * unless explicitly requested via `{ format: "jpeg", quality: 0.85 }`.
- */
-export async function saveArtwork(
-  sourceUri: string,
-  destOrOptions?: string | ArtworkSaveOptions | null,
-  maybeOptions?: ArtworkSaveOptions
-): Promise<MediaStoreArtwork | null> {
-  const fn = NativeModule.saveArtwork;
-  if (typeof fn !== "function") return null;
-  let destUri: string | null = null;
-  let options: ArtworkSaveOptions = {};
-  if (typeof destOrOptions === "string") {
-    destUri = destOrOptions;
-    options = maybeOptions ?? {};
-  } else if (destOrOptions != null) {
-    options = destOrOptions;
-  } else if (maybeOptions != null) {
-    // saveArtwork(uri, null, options): explicit null destination.
-    options = maybeOptions;
-  }
-  const merged: ArtworkSaveOptions = {
-    preserveFormat: true,
-    ...options,
-    ...(options.format == null ? { format: "original" as const } : {}),
-  };
-  const raw = (await fn.call(
-    NativeModule,
-    sourceUri,
-    destUri,
-    merged
-  )) as Record<string, unknown> | null;
-  if (raw == null) return null;
-  return {
-    uri: typeof raw.uri === "string" ? raw.uri : sourceUri,
-    mimeType: typeof raw.mimeType === "string" ? raw.mimeType : null,
-    width: typeof raw.width === "number" ? raw.width : null,
-    height: typeof raw.height === "number" ? raw.height : null,
-    size: typeof raw.size === "number" ? raw.size : null,
-  };
-}
-
-/** Capability detection so callers never assume per-platform support. */
-export async function getCapabilities(): Promise<MediaStoreCapabilities> {
-  const fn = NativeModule.getCapabilities;
-  if (typeof fn !== "function") return { ...VNEXT_CAPABILITIES_FALLBACK };
-  try {
-    const caps = (await fn.call(NativeModule)) as Partial<MediaStoreCapabilities>;
-    const platform = caps.platform ?? (Platform.OS === "ios" ? "ios" : "android");
-    return {
-      platform,
-      metadata: caps.metadata ?? true,
-      artwork: caps.artwork ?? false,
-      replayGain: caps.replayGain ?? false,
-      r128: caps.r128 ?? false,
-      batchMetadata: caps.batchMetadata ?? false,
-      // Intentionally `true` on both platforms. See the deprecation note on
-      // MediaStoreCapabilities.mediaStore -- flipping this to false on iOS
-      // would break callers that gate on it. `photosLibrary` is the accurate
-      // iOS signal, and `platform` is the general one.
-      mediaStore: caps.mediaStore ?? true,
-      photosLibrary: caps.photosLibrary ?? platform === "ios",
-    };
-  } catch (_e) {
-    return { ...VNEXT_CAPABILITIES_FALLBACK };
-  }
-}
-
-/**
- * Convenience: effective playback gain for an audio URI.
- * `mode` selects track/album without silently mixing them.
- */
-export async function getPlaybackGainDb(
-  uri: string,
-  mode: ReplayGainMode = "track",
-  preampDb = 0
-): Promise<number> {
-  const metadata = await getAudioMetadata(uri);
-  return resolveReplayGainDb(metadata?.replayGain, mode, preampDb);
 }
 
 export async function cancelMetadataExtraction(jobId: string): Promise<boolean> {
@@ -794,46 +553,129 @@ export async function getLastRefreshTimestamp(): Promise<number> {
   return NativeModule.getLastRefreshTimestamp();
 }
 
+/**
+ * Get the file path for a media URI. Returns `null` when the path is not available.
+ *
+ * Android: content URI (`content://media/...`), `file://` URI, or an existing path.
+ * iOS: `PHAsset` local identifier, `file://` URI, or an existing path.
+ */
 export async function getPathByUri(uri: string): Promise<string | null> {
   return NativeModule.getPathByUri(uri);
 }
 
+function toFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Read the loudness gain tags (R128 / ReplayGain 1.0) for an audio file.
+ * Returns `null` when the file cannot be read or has no gain tags.
+ */
+export async function getReplayGain(uri: string): Promise<ReplayGain | null> {
+  const fn = NativeModule.getReplayGain;
+  if (typeof fn !== "function") return null;
+  const raw: unknown = await fn.call(NativeModule, uri);
+  if (raw == null || typeof raw !== "object") return null;
+  const data = raw as Record<string, unknown>;
+  const source: ReplayGainSource | null =
+    data.source === "r128" || data.source === "replaygain" ? data.source : null;
+  const gain: ReplayGain = {
+    trackGain: toFiniteNumber(data.trackGain),
+    albumGain: toFiniteNumber(data.albumGain),
+    trackPeak: toFiniteNumber(data.trackPeak),
+    albumPeak: toFiniteNumber(data.albumPeak),
+    source,
+  };
+  if (
+    gain.trackGain === null &&
+    gain.albumGain === null &&
+    gain.trackPeak === null &&
+    gain.albumPeak === null
+  ) {
+    return null;
+  }
+  return gain;
+}
+
+/**
+ * Resolve the playback gain in dB from a `ReplayGain` object.
+ *
+ * `track` uses the track gain. `album` uses the album gain first, then the
+ * track gain. `off` returns `preampDb`. Missing gain values count as 0 dB.
+ */
+export function resolveReplayGainDb(
+  replayGain: ReplayGain | null | undefined,
+  mode: ReplayGainMode = "track",
+  preampDb = 0
+): number {
+  if (mode === "off") return preampDb;
+  if (replayGain == null) return preampDb;
+  const gain =
+    mode === "album"
+      ? replayGain.albumGain ?? replayGain.trackGain ?? 0
+      : replayGain.trackGain ?? 0;
+  return gain + preampDb;
+}
+
+/**
+ * Read gain tags and return the playback gain in dB to apply to a file.
+ * Returns `preampDb` (default 0) when the file has no gain tags.
+ */
+export async function getPlaybackGainDb(
+  uri: string,
+  mode: ReplayGainMode = "track",
+  preampDb = 0
+): Promise<number> {
+  const replayGain = await getReplayGain(uri);
+  return resolveReplayGainDb(replayGain, mode, preampDb);
+}
+
+/** Check if a file or directory exists. */
 export async function fileExists(filePath: string): Promise<boolean> {
   return NativeModule.fileExists(filePath);
 }
 
+/** List the immediate children of a directory. */
 export async function readDirectory(dirPath: string): Promise<Array<{name: string, path: string, isDirectory: boolean}>> {
   return NativeModule.readDirectory(dirPath);
 }
 
+/** List all files and folders below a directory, recursively. */
 export async function readDirectoryRecursive(dirPath: string): Promise<Array<{name: string, path: string, isDirectory: boolean}>> {
   return NativeModule.readDirectoryRecursive(dirPath);
 }
 
+/** Get the size of a file in bytes. Returns 0 when the file does not exist. */
 export async function fileSize(filePath: string): Promise<number> {
   return NativeModule.fileSize(filePath);
 }
 
+/** Create a new empty file and its parent folders. Returns the path, or "" on failure. */
 export async function createFile(filePath: string): Promise<string> {
   return NativeModule.createFile(filePath);
 }
 
+/** Rename or move a file. Returns the new path, or "" on failure. */
 export async function renameFile(oldPath: string, newPath: string): Promise<string> {
   return NativeModule.renameFile(oldPath, newPath);
 }
 
+/** Delete a file or folder. Folders are deleted with all contents. Returns true on success. */
 export async function deleteFile(filePath: string): Promise<boolean> {
   return NativeModule.deleteFile(filePath);
 }
 
+/** Copy a file. Returns the destination path, or "" on failure. */
 export async function copyFile(srcPath: string, dstPath: string): Promise<string> {
   return NativeModule.copyFile(srcPath, dstPath);
 }
 
+/** Move or rename a file. Returns the destination path, or "" on failure. */
 export async function moveFile(srcPath: string, dstPath: string): Promise<string> {
   return NativeModule.moveFile(srcPath, dstPath);
 }
 
+/** Get file count, total size, folder count, and the size histogram for a directory. */
 export async function getDirectoryStatistics(dirPath: string): Promise<{
   fileCount: number;
   totalSize: number;
@@ -843,18 +685,22 @@ export async function getDirectoryStatistics(dirPath: string): Promise<{
   return NativeModule.getDirectoryStatistics(dirPath);
 }
 
+/** Detect a MIME type from the file extension. Unknown types return "application/octet-stream". */
 export async function getMimeType(filePath: string): Promise<string> {
   return NativeModule.getMimeType(filePath);
 }
 
+/** Get the lowercase file extension from a path. */
 export async function getFileExtension(filePath: string): Promise<string> {
   return NativeModule.getFileExtension(filePath);
 }
 
+/** Read a file as UTF-8 text. Returns `null` when the file cannot be read. */
 export async function readFileContents(filePath: string): Promise<string | null> {
   return NativeModule.readFileContents(filePath);
 }
 
+/** Write text or bytes to a file, creating parent folders when needed. */
 export async function writeFileContents(
   filePath: string,
   data: string | Uint8Array

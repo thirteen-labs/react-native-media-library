@@ -47,6 +47,8 @@ const kotlinMethods = [...kotlin.matchAll(/@ReactMethod\s+fun\s+([a-zA-Z0-9_]+)/
 const jsOnly = new Set(["addListener", "removeListeners"]);
 const missingAndroid = specNames.filter((n) => !jsOnly.has(n) && !kotlinMethods.includes(n));
 if (missingAndroid.length) warn(`Android: spec methods with no @ReactMethod: ${missingAndroid.join(", ")}`);
+const missingIos = specNames.filter((n) => !jsOnly.has(n) && !bridged.includes(n));
+if (missingIos.length) warn(`iOS: spec methods with no bridge declaration: ${missingIos.join(", ")}`);
 
 if (errors.length) {
   console.error(errors.map((e) => `ERROR: ${e}`).join("\n"));

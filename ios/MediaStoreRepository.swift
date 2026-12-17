@@ -143,7 +143,7 @@ class MediaStoreRepository {
 
   /// Supported document extensions and their MIME types. Matches the Android
   /// `MimeUtils.documentMimeTypes` list so both platforms return the same types.
-  private static let documentExtensionToMime: [String: String] = [
+  static let documentExtensionToMime: [String: String] = [
     "pdf": "application/pdf",
     "doc": "application/msword",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -343,8 +343,10 @@ class MediaStoreRepository {
          let added = item["dateAdded"] as? Double, added < startDate { return false }
       if let endDate = filterDict["endDate"] as? Double,
          let added = item["dateAdded"] as? Double, added > endDate { return false }
-      if let folder = filterDict["folder"] as? String, !folder.isEmpty,
-         let relativePath = item["relativePath"] as? String, !relativePath.hasPrefix(folder) { return false }
+      if let folder = filterDict["folder"] as? String, !folder.isEmpty {
+        let relativePath = item["relativePath"] as? String ?? ""
+        if !documentFolderMatches(relativePath, prefix: folder) { return false }
+      }
       if let exts = filterDict["extensions"] as? [String], !exts.isEmpty,
          let ext = item["extension"] as? String {
         let wanted = exts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
@@ -369,28 +371,42 @@ class MediaStoreRepository {
     return applyPagination(applySorting(items, sort: sort), pagination: pagination)
   }
 
-  private func findDocument(id: String) -> [String: Any?]? {
+  /// Match a document by id/path, file URL, relative path inside Documents,
+  /// or bare file name (case-insensitive).
+  private func findDocument(matching raw: String) -> [String: Any?]? {
     let items = scanDocumentItems()
-    if let item = items.first(where: { ($0["id"] as? String) == id }) { return item }
-    if let url = URL(string: id), url.scheme == "file" {
+    if let item = items.first(where: {
+      ($0["id"] as? String) == raw || ($0["uri"] as? String) == raw
+    }) { return item }
+
+    if let url = URL(string: raw), url.scheme == "file" {
       let path = url.standardizedFileURL.path
-      return items.first(where: { ($0["id"] as? String) == path })
+      if let item = items.first(where: { ($0["id"] as? String) == path }) { return item }
+    } else if raw.contains("/") || FileManager.default.fileExists(atPath: raw) {
+      let path = URL(fileURLWithPath: raw).standardizedFileURL.path
+      if let item = items.first(where: { ($0["id"] as? String) == path }) { return item }
     }
-    return nil
+
+    let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let decoded = trimmed.removingPercentEncoding ?? trimmed
+    let relative = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard !relative.isEmpty else { return nil }
+    let wantedLower = relative.lowercased()
+    let nameLower = (relative as NSString).lastPathComponent.lowercased()
+    return items.first(where: { item in
+      let fileName = ((item["name"] as? String ?? "") + "." + (item["extension"] as? String ?? ""))
+      let rel = ((item["relativePath"] as? String ?? "") + fileName)
+      if rel.lowercased() == wantedLower { return true }
+      return fileName.lowercased() == nameLower
+    })
+  }
+
+  private func findDocument(id: String) -> [String: Any?]? {
+    return findDocument(matching: id)
   }
 
   private func findDocument(uri: String) -> [String: Any?]? {
-    let items = scanDocumentItems()
-    if let item = items.first(where: { ($0["uri"] as? String) == uri }) { return item }
-    if let url = URL(string: uri), url.scheme == "file" {
-      let path = url.standardizedFileURL.path
-      return items.first(where: { ($0["id"] as? String) == path })
-    }
-    if URL(string: uri)?.scheme == nil && FileManager.default.fileExists(atPath: uri) {
-      let path = URL(fileURLWithPath: uri).standardizedFileURL.path
-      return items.first(where: { ($0["id"] as? String) == path })
-    }
-    return nil
+    return findDocument(matching: uri)
   }
 
   // MARK: - Albums
@@ -506,33 +522,207 @@ class MediaStoreRepository {
     return applyPagination(applySorting(items, sort: sort), pagination: pagination)
   }
 
-  // MARK: - Playlists
+  // MARK: - Playlists (iOS: .m3u/.m3u8/.pls files in the app's Documents folder)
 
-  // Photos has no playlist store. Android reads MediaStore audio playlists
-  // (.m3u/.pls); iOS has no public API for that, so this returns an empty list
-  // instead of a wrong or crashing query.
+  private static let playlistExtensions: Set<String> = ["m3u", "m3u8", "pls"]
+
+  /// Scan the app's Documents folder for playlist files and count the tracks
+  /// that resolve to files in the app sandbox.
+  private func scanPlaylistFiles() -> [[String: Any?]] {
+    let fm = FileManager.default
+    guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return [] }
+    let keys: [URLResourceKey] = [.isRegularFileKey, .creationDateKey, .contentModificationDateKey]
+    guard let enumerator = fm.enumerator(at: docsURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+      return []
+    }
+
+    let rootPath = docsURL.standardizedFileURL.path
+    var allFiles: [(url: URL, values: URLResourceValues?)] = []
+    var byPath: [String: URL] = [:]
+    var byName: [String: URL] = [:]
+
+    for case let fileURL as URL in enumerator {
+      let values = try? fileURL.resourceValues(forKeys: Set(keys))
+      guard values?.isRegularFile == true else { continue }
+      let path = fileURL.standardizedFileURL.path
+      allFiles.append((fileURL, values))
+      byPath[path] = fileURL
+      var relative = path.hasPrefix(rootPath) ? String(path.dropFirst(rootPath.count)) : path
+      while relative.hasPrefix("/") { relative.removeFirst() }
+      byPath[relative] = fileURL
+      byName[fileURL.lastPathComponent.lowercased()] = fileURL
+    }
+
+    var items: [[String: Any?]] = []
+    for entry in allFiles {
+      let fileURL = entry.url
+      let ext = fileURL.pathExtension.lowercased()
+      guard MediaStoreRepository.playlistExtensions.contains(ext) else { continue }
+      let values = entry.values
+      let tracks = playlistTrackDurations(for: fileURL, byPath: byPath, byName: byName)
+      let name = fileURL.deletingPathExtension().lastPathComponent
+      let created = (values?.creationDate ?? Date()).timeIntervalSince1970 * 1000
+      let modified = (values?.contentModificationDate ?? values?.creationDate ?? Date()).timeIntervalSince1970 * 1000
+
+      items.append([
+        "id": fileURL.standardizedFileURL.path,
+        "name": name,
+        "songCount": tracks.count,
+        "duration": tracks.reduce(0.0) { $0 + $1 },
+        "dateAdded": created,
+        "dateModified": modified
+      ])
+    }
+    return items
+  }
+
+  /// Resolve playlist entries to files and return their duration in ms.
+  private func playlistTrackDurations(for url: URL, byPath: [String: URL], byName: [String: URL]) -> [Double] {
+    let entries: [(path: String, lengthMs: Double?)]
+    if url.pathExtension.lowercased() == "pls" {
+      entries = parsePlsPlaylist(url)
+    } else {
+      entries = parseM3uPlaylist(url)
+    }
+
+    var durations: [Double] = []
+    let baseDir = url.deletingLastPathComponent()
+    for entry in entries {
+      guard let trackURL = resolvePlaylistEntry(entry.path, baseDir: baseDir, byPath: byPath, byName: byName) else { continue }
+      if let known = entry.lengthMs {
+        durations.append(known)
+      } else {
+        durations.append(trackDurationMs(trackURL) ?? 0.0)
+      }
+    }
+    return durations
+  }
+
+  private func resolvePlaylistEntry(_ raw: String, baseDir: URL, byPath: [String: URL], byName: [String: URL]) -> URL? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let fm = FileManager.default
+    var candidates: [URL] = []
+    if let candidate = URL(string: trimmed), candidate.isFileURL {
+      candidates.append(candidate)
+    } else if trimmed.hasPrefix("/") {
+      candidates.append(URL(fileURLWithPath: trimmed))
+    } else {
+      candidates.append(baseDir.appendingPathComponent(trimmed))
+      if let exact = byPath[trimmed] { candidates.append(exact) }
+      let decoded = trimmed.removingPercentEncoding ?? trimmed
+      if let exact = byPath[decoded] { candidates.append(exact) }
+      let name = (decoded as NSString).lastPathComponent
+      if let match = byName[name.lowercased()] { candidates.append(match) }
+    }
+    for candidate in candidates {
+      let path = candidate.standardizedFileURL.path
+      if fm.fileExists(atPath: path) {
+        return byPath[path] ?? URL(fileURLWithPath: path)
+      }
+    }
+    return nil
+  }
+
+  private func readPlaylistText(_ url: URL) -> String? {
+    if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+    if let data = try? Data(contentsOf: url) { return String(data: data, encoding: .isoLatin1) }
+    return nil
+  }
+
+  /// Parse M3U/M3U8. `#EXTINF:<seconds>,<title>` gives the track length.
+  private func parseM3uPlaylist(_ url: URL) -> [(path: String, lengthMs: Double?)] {
+    guard let text = readPlaylistText(url) else { return [] }
+    var entries: [(path: String, lengthMs: Double?)] = []
+    var pendingDuration: Double?
+    for rawLine in text.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty { continue }
+      if line.hasPrefix("#") {
+        if line.uppercased().hasPrefix("#EXTINF:") {
+          let body = String(line.dropFirst("#EXTINF:".count))
+          let secondsText = body.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+          if let seconds = Double(secondsText.trimmingCharacters(in: .whitespaces)), seconds >= 0 {
+            pendingDuration = seconds * 1000
+          }
+        }
+        continue
+      }
+      entries.append((path: line, lengthMs: pendingDuration))
+      pendingDuration = nil
+    }
+    return entries
+  }
+
+  /// Parse PLS: `FileN=<path>` with optional `LengthN=<seconds>`.
+  private func parsePlsPlaylist(_ url: URL) -> [(path: String, lengthMs: Double?)] {
+    guard let text = readPlaylistText(url) else { return [] }
+    var files: [Int: String] = [:]
+    var lengths: [Int: Double] = [:]
+    for rawLine in text.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let eq = line.firstIndex(of: "=") else { continue }
+      let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+      let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+      if key.hasPrefix("file"), let number = Int(key.dropFirst(4)) {
+        files[number] = value
+      } else if key.hasPrefix("length"), let number = Int(key.dropFirst(6)) {
+        if let seconds = Double(value), seconds >= 0 { lengths[number] = seconds * 1000 }
+      }
+    }
+    var entries: [(path: String, lengthMs: Double?)] = []
+    for number in files.keys.sorted() {
+      guard let path = files[number] else { continue }
+      entries.append((path: path, lengthMs: lengths[number]))
+    }
+    return entries
+  }
+
+  private func trackDurationMs(_ url: URL) -> Double? {
+    let seconds = AVURLAsset(url: url).duration.seconds
+    return seconds.isFinite ? seconds * 1000 : nil
+  }
+
   func getPlaylists(sort: Any?, pagination: Any?) -> [[String: Any?]] {
-    return []
+    let items = scanPlaylistFiles()
+    return applyPagination(applySorting(items, sort: sort), pagination: pagination)
   }
 
   // MARK: - Folders (iOS: group app Documents files by relativePath, like Android)
+
+  private static let rootFolderPath = "/"
+
+  /// Map a document `relativePath` to a folder path. Root files use `"/"`.
+  private func folderPathFor(_ relativePath: String) -> String {
+    return relativePath.isEmpty ? MediaStoreRepository.rootFolderPath : relativePath
+  }
+
+  private func folderName(for path: String) -> String {
+    if path == MediaStoreRepository.rootFolderPath { return "Documents" }
+    let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+    return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+  }
+
+  private func documentFolderMatches(_ relativePath: String, prefix: String) -> Bool {
+    if prefix == MediaStoreRepository.rootFolderPath { return relativePath.isEmpty }
+    return relativePath.hasPrefix(prefix)
+  }
 
   func getFolders(sort: Any?, filter: Any?, pagination: Any?) -> [[String: Any?]] {
     var folderMap: [String: [String: Any?]] = [:]
 
     for item in applyDocumentFilter(scanDocumentItems(), filter: filter) {
-      guard let path = item["relativePath"] as? String, !path.isEmpty else { continue }
-      let size = item["size"] as? Double ?? 0
+      let relative = item["relativePath"] as? String ?? ""
+      let path = folderPathFor(relative)
+      let size = (item["size"] as? NSNumber)?.doubleValue ?? 0
       if var folder = folderMap[path] {
         folder["fileCount"] = (folder["fileCount"] as? Int ?? 0) + 1
         folder["totalSize"] = (folder["totalSize"] as? Double ?? 0) + size
         folderMap[path] = folder
       } else {
-        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
-        let name = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
         folderMap[path] = [
           "id": path,
-          "name": name,
+          "name": folderName(for: path),
           "path": path,
           "fileCount": 1,
           "totalSize": size
@@ -549,13 +739,12 @@ class MediaStoreRepository {
     var folderMap: [String: [String: Any?]] = [:]
 
     for item in scanDocumentItems() {
-      guard let path = item["relativePath"] as? String, !path.isEmpty else { continue }
-      if let prefix = folderPath, !prefix.isEmpty, !path.hasPrefix(prefix) { continue }
+      let relative = item["relativePath"] as? String ?? ""
+      if let prefix = folderPath, !prefix.isEmpty, !documentFolderMatches(relative, prefix: prefix) { continue }
+      let path = folderPathFor(relative)
 
       let size = (item["size"] as? NSNumber)?.doubleValue ?? 0
       let mime = (item["mimeType"] as? String ?? "").lowercased()
-      let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
-      let name = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
 
       if var folder = folderMap[path] {
         folder["fileCount"] = (folder["fileCount"] as? Int ?? 0) + 1
@@ -577,7 +766,7 @@ class MediaStoreRepository {
         incrementBreakdown(&breakdown, mime: mime)
         folderMap[path] = [
           "id": path,
-          "name": name,
+          "name": folderName(for: path),
           "path": path,
           "fileCount": 1,
           "totalSize": size,
@@ -617,9 +806,9 @@ class MediaStoreRepository {
   func refreshIncremental(lastTimestamp: Double?) -> [String: Any?] {
     let since = lastTimestamp ?? MediaStoreRepository.lastRefreshTimestamp
     let sinceDate = Date(timeIntervalSince1970: since / 1000)
-    var addedCount = 0
-    var modifiedCount = 0
-    var removedCount = 0
+    var addedItems: [[String: Any?]] = []
+    var modifiedItems: [[String: Any?]] = []
+    var removedIds: [String] = []
 
     let fetchOptions = PHFetchOptions()
     fetchOptions.predicate = NSPredicate(format: "modificationDate >= %@", sinceDate as NSDate)
@@ -630,10 +819,11 @@ class MediaStoreRepository {
 
     for result in [audioResult, videoResult, imageResult] {
       result.enumerateObjects { asset, _, _ in
+        guard let item = self.mapAsset(asset) else { return }
         if MediaStoreRepository.knownAssetIds.contains(asset.localIdentifier) {
-          modifiedCount += 1
+          modifiedItems.append(item)
         } else {
-          addedCount += 1
+          addedItems.append(item)
           MediaStoreRepository.knownAssetIds.insert(asset.localIdentifier)
         }
       }
@@ -647,14 +837,13 @@ class MediaStoreRepository {
       currentDocPaths.insert(path)
       if MediaStoreRepository.knownDocumentPaths.contains(path) {
         let modified = (item["dateModified"] as? NSNumber)?.doubleValue ?? 0
-        if modified >= since { modifiedCount += 1 }
+        if modified >= since { modifiedItems.append(item) }
       } else {
-        addedCount += 1
+        addedItems.append(item)
         MediaStoreRepository.knownDocumentPaths.insert(path)
       }
     }
-    removedCount += MediaStoreRepository.knownDocumentPaths.subtracting(currentDocPaths).count
-    MediaStoreRepository.knownDocumentPaths = MediaStoreRepository.knownDocumentPaths.union(currentDocPaths)
+    removedIds.append(contentsOf: MediaStoreRepository.knownDocumentPaths.subtracting(currentDocPaths))
 
     // Removed photos: only for asset identifiers seen in earlier refreshes.
     var present = Set<String>()
@@ -662,16 +851,20 @@ class MediaStoreRepository {
       let all = PHAsset.fetchAssets(with: type, options: nil)
       all.enumerateObjects { asset, _, _ in present.insert(asset.localIdentifier) }
     }
-    removedCount += MediaStoreRepository.knownAssetIds.subtracting(present).count
+    removedIds.append(contentsOf: MediaStoreRepository.knownAssetIds.subtracting(present))
     MediaStoreRepository.knownAssetIds = MediaStoreRepository.knownAssetIds.intersection(present)
+    MediaStoreRepository.knownDocumentPaths = currentDocPaths
 
     MediaStoreRepository.lastRefreshTimestamp = Date().timeIntervalSince1970 * 1000
 
     return [
-      "added": addedCount,
-      "modified": modifiedCount,
-      "removed": removedCount,
-      "timestamp": MediaStoreRepository.lastRefreshTimestamp
+      "added": addedItems.count,
+      "modified": modifiedItems.count,
+      "removed": removedIds.count,
+      "timestamp": MediaStoreRepository.lastRefreshTimestamp,
+      "addedItems": addedItems,
+      "modifiedItems": modifiedItems,
+      "removedIds": removedIds
     ]
   }
 
@@ -775,12 +968,7 @@ class MediaStoreRepository {
     }
   }
 
-  func getByUri(uri: String) -> [String: Any?]? {
-    if let document = findDocument(uri: uri) { return document }
-    // Try to fetch by local identifier
-    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [uri], options: nil)
-    guard let asset = fetchResult.firstObject else { return nil }
-
+  private func mapAsset(_ asset: PHAsset) -> [String: Any?]? {
     switch asset.mediaType {
     case .audio:
       let metadata = getAudioMetadata(for: asset)
@@ -793,6 +981,38 @@ class MediaStoreRepository {
     default:
       return nil
     }
+  }
+
+  func getByUri(uri: String) -> [String: Any?]? {
+    if let document = findDocument(uri: uri) { return document }
+    // Try a PHAsset local identifier first.
+    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [uri], options: nil)
+    if let asset = fetchResult.firstObject {
+      return mapAsset(asset)
+    }
+    // Media item `uri` values on iOS are original file names. Match them
+    // case-insensitively, including the file name part of a path or file URL.
+    let raw: String
+    if let url = URL(string: uri), url.isFileURL {
+      raw = url.lastPathComponent
+    } else {
+      raw = (uri as NSString).lastPathComponent
+    }
+    let wanted = raw.removingPercentEncoding ?? raw
+    guard !wanted.isEmpty else { return nil }
+    for type in [PHAssetMediaType.audio, PHAssetMediaType.video, PHAssetMediaType.image] {
+      let results = PHAsset.fetchAssets(with: type, options: nil)
+      var match: PHAsset?
+      results.enumerateObjects { asset, _, stop in
+        let original = PHAssetResource.assetResources(for: asset).first?.originalFilename ?? ""
+        if original.caseInsensitiveCompare(wanted) == .orderedSame {
+          match = asset
+          stop.pointee = true
+        }
+      }
+      if let asset = match { return mapAsset(asset) }
+    }
+    return nil
   }
 
   func getPathByUri(uri: String) -> String? {
@@ -817,8 +1037,12 @@ class MediaStoreRepository {
   // MARK: - Detailed Metadata
 
   func getDetailedMetadata(mediaType: String, id: String) -> [String: Any?]? {
-    if mediaType == "document" || FileManager.default.fileExists(atPath: id) || URL(string: id)?.scheme == "file" {
+    if FileManager.default.fileExists(atPath: id) || URL(string: id)?.scheme == "file" {
       return getDetailedMetadataByUri(uri: id)
+    }
+    if mediaType == "document" {
+      guard let doc = findDocument(id: id), let path = doc["id"] as? String else { return nil }
+      return getDetailedMetadataByUri(uri: path)
     }
     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
     guard let asset = fetchResult.firstObject else { return nil }
@@ -889,11 +1113,16 @@ class MediaStoreRepository {
   @available(iOS 16.0, *)
   func getDetailedMetadataAsync(mediaType: String, id: String) async -> [String: Any?]? {
     if mediaType == "document" || FileManager.default.fileExists(atPath: id) || URL(string: id)?.scheme == "file" {
+      var resolvedId = id
+      if !FileManager.default.fileExists(atPath: id), URL(string: id)?.scheme != "file" {
+        guard let doc = findDocument(id: id), let path = doc["id"] as? String else { return nil }
+        resolvedId = path
+      }
       let url: URL
-      if let candidate = URL(string: id), candidate.scheme == "file" {
+      if let candidate = URL(string: resolvedId), candidate.scheme == "file" {
         url = candidate
       } else {
-        url = URL(fileURLWithPath: id)
+        url = URL(fileURLWithPath: resolvedId)
       }
       let mime = documentExtensionToMime[url.pathExtension.lowercased()] ?? mimeTypeFromExtension(url.pathExtension)
       return await extractMetadataAsync(for: url, mediaType: "document", mimeType: mime)
@@ -2101,6 +2330,16 @@ class MediaStoreRepository {
     catch { return false }
   }
 
+  /// Read only the R128 / ReplayGain loudness tags for a file.
+  /// Returns nil when the file cannot be read or has no gain tags.
+  func getReplayGain(uri: String) -> [String: Any?]? {
+    guard let url = resolveAudioFileURL(uri),
+          FileManager.default.fileExists(atPath: url.path) else { return nil }
+    let gain = readReplayGainTags(url: url)
+    if gain["source"] as? String == nil { return nil }
+    return compact(gain)
+  }
+
   // MARK: - vNext: unified audio metadata + artwork engine
 
   /// Unified per-file metadata. Native owns R128 Q8.8 → dB normalization.
@@ -2585,6 +2824,68 @@ class MediaStoreRepository {
     case 0: return "Uncalibrated"
     default: return "Uncalibrated"
     }
+  }
+}
+
+// MARK: - Metadata Job Tracker
+
+/// Tracks in-flight metadata extractions so they can be cancelled by job id or
+/// by the URI being read. Matches the Android job id format (`meta_<n>`).
+final class MetadataJobTracker {
+  static let shared = MetadataJobTracker()
+
+  private final class Job {
+    let uri: String
+    var cancelled = false
+    init(uri: String) { self.uri = uri }
+  }
+
+  private let lock = NSLock()
+  private var jobs: [String: Job] = [:]
+  private var counter = 0
+
+  func beginJob(uri: String) -> String {
+    lock.lock()
+    counter += 1
+    let id = "meta_\(counter)"
+    jobs[id] = Job(uri: uri)
+    lock.unlock()
+    return id
+  }
+
+  func isCancelled(_ jobId: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return jobs[jobId]?.cancelled ?? false
+  }
+
+  func endJob(_ jobId: String) {
+    lock.lock()
+    jobs.removeValue(forKey: jobId)
+    lock.unlock()
+  }
+
+  /// `jobIdOrUri` accepts a registered job id or the URI being read.
+  func cancel(jobIdOrUri: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if let job = jobs[jobIdOrUri] {
+      job.cancelled = true
+      return true
+    }
+    for job in jobs.values where job.uri == jobIdOrUri {
+      job.cancelled = true
+      return true
+    }
+    return false
+  }
+
+  func cancelAll() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if jobs.isEmpty { return false }
+    for job in jobs.values { job.cancelled = true }
+    return true
   }
 }
 

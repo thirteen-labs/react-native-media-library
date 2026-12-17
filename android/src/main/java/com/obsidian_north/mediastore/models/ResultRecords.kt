@@ -45,9 +45,14 @@ class IncrementalChangesRecord {
   var modified: Int = 0
   var removed: Int = 0
   var timestamp: Long = 0L
+  var addedItems: List<Map<String, Any?>> = emptyList()
+  var modifiedItems: List<Map<String, Any?>> = emptyList()
+  var removedIds: List<String> = emptyList()
 
   fun toMap(): Map<String, Any?> = mapOf(
     "added" to added, "modified" to modified,
-    "removed" to removed, "timestamp" to timestamp
+    "removed" to removed, "timestamp" to timestamp,
+    "addedItems" to addedItems, "modifiedItems" to modifiedItems,
+    "removedIds" to removedIds
   )
 }

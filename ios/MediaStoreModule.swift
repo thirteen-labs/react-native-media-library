@@ -21,6 +21,25 @@ private enum MetadataBridge {
       "errorCode": "FILE_NOT_FOUND",
     ]
   }
+
+  static func cancelled() -> [String: Any] {
+    return [
+      "metadata": [:] as [String: Any],
+      "status": "cancelled",
+      "warnings": ["Metadata extraction was cancelled"] as [String],
+      "errorCode": "CANCELLED",
+    ]
+  }
+
+  static func cancelledInspection(uri: String) -> [String: Any] {
+    return [
+      "uri": uri,
+      "sources": ["mediaStore": false, "mediaMetadataRetriever": false, "exif": false],
+      "fields": [:] as [String: Any],
+      "warnings": ["Metadata extraction was cancelled"] as [String],
+      "status": "cancelled",
+    ]
+  }
 }
 
 @objc(MediaStoreModule)
@@ -221,22 +240,42 @@ class MediaStoreModule: RCTEventEmitter {
   @objc
   func getDetailedMetadata(_ mediaType: String, itemId: String,
                            resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+    let jobId = MetadataJobTracker.shared.beginJob(uri: itemId)
     if #available(iOS 16.0, *) {
       Task {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = await repository.getDetailedMetadataAsync(mediaType: mediaType, id: itemId) else {
-          resolve(NSNull())
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : NSNull())
+          return
+        }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
           return
         }
         resolve(MetadataBridge.wrap(detailed))
       }
     } else {
-      runInBackground(resolve) {
+      workQueue.async {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = repository.getDetailedMetadata(mediaType: mediaType, id: itemId) else {
-          return NSNull()
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : NSNull())
+          return
         }
-        return MetadataBridge.wrap(detailed)
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
+        resolve(MetadataBridge.wrap(detailed))
       }
     }
   }
@@ -244,22 +283,44 @@ class MediaStoreModule: RCTEventEmitter {
   @objc
   func getDetailedMetadataByUri(_ uri: String,
                                 resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+    let jobId = MetadataJobTracker.shared.beginJob(uri: uri)
     if #available(iOS 16.0, *) {
       Task {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = await repository.getDetailedMetadataByUriAsync(uri: uri) else {
-          resolve(MetadataBridge.failed("File not found or unsupported"))
+          let failure = MetadataBridge.failed("File not found or unsupported")
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : failure)
+          return
+        }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
           return
         }
         resolve(MetadataBridge.wrap(detailed))
       }
     } else {
-      runInBackground(resolve) {
+      workQueue.async {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = repository.getDetailedMetadataByUri(uri: uri) else {
-          return MetadataBridge.failed("File not found or unsupported")
+          let failure = MetadataBridge.failed("File not found or unsupported")
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : failure)
+          return
         }
-        return MetadataBridge.wrap(detailed)
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
+        resolve(MetadataBridge.wrap(detailed))
       }
     }
   }
@@ -497,16 +558,23 @@ class MediaStoreModule: RCTEventEmitter {
   func getMetadata(_ uri: String, options: NSDictionary?,
                  resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
     let level = (options?["level"] as? String) ?? "full"
+    let jobId = MetadataJobTracker.shared.beginJob(uri: uri)
     if #available(iOS 16.0, *) {
       Task {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = await repository.getDetailedMetadataByUriAsync(uri: uri) else {
-          resolve([
+          let failure: [String: Any] = [
             "metadata": [:] as [String: Any],
             "status": "failed",
             "warnings": ["File not found or unsupported"],
             "errorCode": "FILE_NOT_FOUND"
-          ] as [String: Any])
+          ] as [String: Any]
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : failure)
           return
         }
         var filtered = detailed
@@ -539,6 +607,10 @@ class MediaStoreModule: RCTEventEmitter {
           if let artwork = detailed["artwork"] { out["artwork"] = artwork }
           filtered = out
         }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         resolve([
           "metadata": filtered,
           "status": "complete",
@@ -547,15 +619,22 @@ class MediaStoreModule: RCTEventEmitter {
         ] as [String: Any])
       }
     } else {
-      runInBackground(resolve) {
+      workQueue.async {
+        defer { MetadataJobTracker.shared.endJob(jobId) }
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
         let repository = MediaStoreRepository()
         guard let detailed = repository.getDetailedMetadataByUri(uri: uri) else {
-          return [
+          let failure: [String: Any] = [
             "metadata": [:] as [String: Any],
             "status": "failed",
             "warnings": ["File not found or unsupported"],
             "errorCode": "FILE_NOT_FOUND"
           ] as [String: Any]
+          resolve(MetadataJobTracker.shared.isCancelled(jobId) ? MetadataBridge.cancelled() : failure)
+          return
         }
         var filtered = detailed
         if level == "basic" {
@@ -587,12 +666,16 @@ class MediaStoreModule: RCTEventEmitter {
           if let artwork = detailed["artwork"] { out["artwork"] = artwork }
           filtered = out
         }
-        return [
+        if MetadataJobTracker.shared.isCancelled(jobId) {
+          resolve(MetadataBridge.cancelled())
+          return
+        }
+        resolve([
           "metadata": filtered,
           "status": "complete",
           "warnings": [] as [String],
           "errorCode": NSNull()
-        ] as [String: Any]
+        ] as [String: Any])
       }
     }
   }
@@ -623,7 +706,12 @@ class MediaStoreModule: RCTEventEmitter {
   @objc
   func inspectMetadata(_ uri: String,
                      resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+    let jobId = MetadataJobTracker.shared.beginJob(uri: uri)
     runInBackground(resolve) {
+      defer { MetadataJobTracker.shared.endJob(jobId) }
+      if MetadataJobTracker.shared.isCancelled(jobId) {
+        return MetadataBridge.cancelledInspection(uri: uri)
+      }
       let repository = MediaStoreRepository()
       guard let detailed = repository.getDetailedMetadataByUri(uri: uri) else {
         return [
@@ -644,6 +732,9 @@ class MediaStoreModule: RCTEventEmitter {
           fields[key] = ["value": value as Any, "source": "mediastore"]
         }
       }
+      if MetadataJobTracker.shared.isCancelled(jobId) {
+        return MetadataBridge.cancelledInspection(uri: uri)
+      }
       let hasExif = (detailed["image"] as? [String: Any?])?["exif"] != nil
       return [
         "uri": uri,
@@ -659,14 +750,20 @@ class MediaStoreModule: RCTEventEmitter {
   @objc
   func cancelMetadataExtraction(_ jobId: String,
                              resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-    // iOS extracts metadata synchronously per call; there is no job queue to
-    // cancel. Return false rather than pretending a cancellation happened.
-    resolve(false)
+    resolve(MetadataJobTracker.shared.cancel(jobIdOrUri: jobId))
   }
 
   @objc
   func cancelAllMetadataExtraction(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-    resolve(false)
+    resolve(MetadataJobTracker.shared.cancelAll())
+  }
+
+  @objc
+  func getReplayGain(_ uri: String,
+                    resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+    runInBackground(resolve) {
+      MediaStoreRepository().getReplayGain(uri: uri)
+    }
   }
 
   // MARK: - vNext: unified audio metadata + artwork engine

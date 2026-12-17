@@ -31,6 +31,9 @@ class MediaStoreCache(private val maxSize: Int = 100) {
   fun invalidate() { cache.clear(); lastRefreshTimestamp = System.currentTimeMillis() }
 
   @Synchronized
+  fun resetForRefresh() { cache.clear(); removedSinceRefresh.clear(); lastRefreshTimestamp = System.currentTimeMillis() }
+
+  @Synchronized
   fun size(): Int = cache.size
 
   @Synchronized

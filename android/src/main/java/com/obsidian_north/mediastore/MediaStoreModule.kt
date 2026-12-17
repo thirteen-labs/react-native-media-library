@@ -11,6 +11,7 @@ import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.obsidian_north.mediastore.artwork.ArtworkExtractor
 import com.obsidian_north.mediastore.artwork.ArtworkSaver
+import com.obsidian_north.mediastore.metadata.audio.ReplayGainReader
 import com.obsidian_north.mediastore.metadata.audio.UnifiedAudioMetadataReader
 import com.obsidian_north.mediastore.models.*
 import com.obsidian_north.mediastore.utils.CursorUtils
@@ -34,14 +35,34 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   private val knownIdsByType = mutableMapOf<String, MutableSet<String>>()
 
   @Synchronized
-  private fun classifyIds(type: String, ids: List<String>): Pair<Int, Int> {
+  private fun classifyIds(type: String, ids: List<String>): Pair<List<String>, List<String>> {
     val known = knownIdsByType.getOrPut(type) { mutableSetOf() }
-    var added = 0
-    var modified = 0
+    val added = mutableListOf<String>()
+    val modified = mutableListOf<String>()
     for (id in ids) {
-      if (known.add(id)) added++ else modified++
+      if (id.isEmpty()) continue
+      if (known.add(id)) added.add(id) else modified.add(id)
     }
     return added to modified
+  }
+
+  private fun queryItemById(type: String, id: String): Map<String, Any?>? {
+    val cursor = when (type) {
+      "audio" -> repository.queryAudio(queryBuilder.buildAudioProjection(), "${MediaStore.Audio.Media._ID} = ?", arrayOf(id), null)
+      "video" -> repository.queryVideo(queryBuilder.buildVideoProjection(), "${MediaStore.Video.Media._ID} = ?", arrayOf(id), null)
+      "image" -> repository.queryImages(queryBuilder.buildImageProjection(), "${MediaStore.Images.Media._ID} = ?", arrayOf(id), null)
+      "document" -> repository.queryDocuments(queryBuilder.buildDocumentProjection(), "${MediaStore.Files.FileColumns._ID} = ?", arrayOf(id), null)
+      else -> null
+    } ?: return null
+    return cursor.use {
+      when (val item = mapper.mapSingle(it, type)) {
+        is AudioRecord -> item.toMap()
+        is VideoRecord -> item.toMap()
+        is ImageRecord -> item.toMap()
+        is DocumentRecord -> item.toMap()
+        else -> null
+      }
+    }
   }
 
   override fun getName(): String = "MediaStore"
@@ -253,8 +274,8 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   fun refreshIncremental(lastTimestamp: Double?, promise: Promise) {
     coroutineMethod({
       val since = lastTimestamp?.toLong() ?: cache.getLastRefreshTimestamp()
-      var addedCount = 0
-      var modifiedCount = 0
+      val addedList = mutableListOf<Map<String, Any?>>()
+      val modifiedList = mutableListOf<Map<String, Any?>>()
       for (type in listOf("audio", "video", "image", "document")) {
         val projection = when (type) { "audio" -> queryBuilder.buildAudioProjection(); "video" -> queryBuilder.buildVideoProjection(); "image" -> queryBuilder.buildImageProjection(); "document" -> queryBuilder.buildDocumentProjection(); else -> continue }
         val cursor = repository.queryIncremental(since, projection, type)
@@ -265,15 +286,16 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
             if (idIndex >= 0) ids.add(c.getString(idIndex) ?: "")
           }
         }
-        val (added, modified) = classifyIds(type, ids)
-        addedCount += added
-        modifiedCount += modified
+        val (addedIds, modifiedIds) = classifyIds(type, ids)
+        for (id in addedIds) queryItemById(type, id)?.let { addedList.add(it) }
+        for (id in modifiedIds) queryItemById(type, id)?.let { modifiedList.add(it) }
       }
-      val removedItems = cache.getAndClearRemovedItems()
+      val removedList = cache.getAndClearRemovedItems()
       cache.setLastRefreshTimestamp(System.currentTimeMillis())
       IncrementalChangesRecord().apply {
-        added = addedCount; modified = modifiedCount
-        removed = removedItems.size; timestamp = System.currentTimeMillis()
+        added = addedList.size; modified = modifiedList.size
+        removed = removedList.size; timestamp = System.currentTimeMillis()
+        addedItems = addedList; modifiedItems = modifiedList; removedIds = removedList
       }.toMap()
     }, promise)
   }
@@ -480,7 +502,8 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
 
   @ReactMethod
   fun refresh(promise: Promise) {
-    cache.invalidate()
+    cache.resetForRefresh()
+    knownIdsByType.clear()
     repository.metadataService.getCache().invalidateAll()
     promise.resolve(null)
   }
@@ -488,6 +511,11 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   @ReactMethod
   fun getPathByUri(uri: String, promise: Promise) {
     coroutineMethod({ repository.getPathByUri(uri) }, promise)
+  }
+
+  @ReactMethod
+  fun getReplayGain(uri: String, promise: Promise) {
+    coroutineMethod({ ReplayGainReader.read(context, uri) }, promise)
   }
 
   @ReactMethod
@@ -820,8 +848,11 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
     coroutineMethod({
       val file = File(filePath)
       file.parentFile?.mkdirs()
-      if (file.createNewFile()) {
-        file.toURI().toString()
+      if (file.exists()) {
+        file.writeBytes(ByteArray(0))
+        filePath
+      } else if (file.createNewFile()) {
+        filePath
       } else {
         ""
       }
@@ -832,6 +863,7 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   fun renameFile(oldPath: String, newPath: String, promise: Promise) {
     coroutineMethod({
       val file = File(oldPath)
+      File(newPath).parentFile?.mkdirs()
       if (file.renameTo(File(newPath))) {
         newPath
       } else {
@@ -844,7 +876,8 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   fun deleteFile(filePath: String, promise: Promise) {
     coroutineMethod({
       val file = File(filePath)
-      file.delete()
+      if (!file.exists()) return@coroutineMethod false
+      if (file.isDirectory) file.deleteRecursively() else file.delete()
     }, promise)
   }
 
@@ -854,9 +887,11 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
       val src = File(srcPath)
       val dst = File(dstPath)
       dst.parentFile?.mkdirs()
-      if (src.exists()) {
-        dst.writeBytes(src.readBytes())
-        dst.absolutePath
+      if (src.exists() && src.isFile) {
+        src.inputStream().use { input ->
+          dst.outputStream().use { output -> input.copyTo(output) }
+        }
+        dstPath
       } else ""
     }, promise)
   }
@@ -867,8 +902,8 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
       val src = File(srcPath)
       val dst = File(dstPath)
       dst.parentFile?.mkdirs()
-      if (src.renameTo(dst)) {
-        dst.absolutePath
+      if (src.exists() && src.renameTo(dst)) {
+        dstPath
       } else ""
     }, promise)
   }
@@ -907,12 +942,12 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
         recursiveStats(file, stats)
       } else {
         stats.fileCount++
-        stats.totalSize += file.length()
-        val sizeMB = file.length() / (1024 * 1024)
-        if (sizeMB < 1) { stats.histogram["lessThan1MB"] = (stats.histogram["lessThan1MB"] ?: 0) + 1 }
-        else if (sizeMB < 10) { stats.histogram["from1to10MB"] = (stats.histogram["from1to10MB"] ?: 0) + 1 }
-        else if (sizeMB < 100) { stats.histogram["from10to100MB"] = (stats.histogram["from10to100MB"] ?: 0) + 1 }
-        else if (sizeMB < 1024) { stats.histogram["from100MBto1GB"] = (stats.histogram["from100MBto1GB"] ?: 0) + 1 }
+        val size = file.length()
+        stats.totalSize += size
+        if (size < 1_048_576L) { stats.histogram["lessThan1MB"] = (stats.histogram["lessThan1MB"] ?: 0) + 1 }
+        else if (size < 10_485_760L) { stats.histogram["from1to10MB"] = (stats.histogram["from1to10MB"] ?: 0) + 1 }
+        else if (size < 104_857_600L) { stats.histogram["from10to100MB"] = (stats.histogram["from10to100MB"] ?: 0) + 1 }
+        else if (size < 1_073_741_824L) { stats.histogram["from100MBto1GB"] = (stats.histogram["from100MBto1GB"] ?: 0) + 1 }
         else { stats.histogram["greaterThan1GB"] = (stats.histogram["greaterThan1GB"] ?: 0) + 1 }
       }
     }
@@ -958,7 +993,7 @@ class MediaStoreModule(reactContext: ReactApplicationContext) : ReactContextBase
   @ReactMethod
   fun getFileExtension(filePath: String, promise: Promise) {
     coroutineMethod({
-      File(filePath).extension
+      File(filePath).extension.lowercase()
     }, promise)
   }
 }

@@ -16,7 +16,7 @@ class MediaStoreQueryBuilder {
       MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.TRACK,
       MediaStore.Audio.Media.YEAR,
       MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.DATE_MODIFIED,
-      MediaStore.Audio.Media.BITRATE, MediaStore.Audio.Media.MIME_TYPE,
+      MediaStore.Audio.Media.MIME_TYPE,
       MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DISPLAY_NAME,
       MediaStore.Audio.Media.COMPOSER, MediaStore.Audio.Media.BOOKMARK,
       MediaStore.Audio.Media.IS_MUSIC, MediaStore.Audio.Media.IS_PODCAST,
@@ -27,6 +27,7 @@ class MediaStoreQueryBuilder {
       columns.add(MediaStore.Audio.Media.RELATIVE_PATH)
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      columns.add(MediaStore.Audio.Media.BITRATE)
       columns.add(MediaStore.Audio.Media.WRITER)
       columns.add(MediaStore.Audio.Media.ALBUM_ARTIST)
       columns.add(MediaStore.Audio.Media.DISC_NUMBER)
@@ -127,7 +128,14 @@ class MediaStoreQueryBuilder {
         conditions.add("(${exts.joinToString(" OR ") { "${MediaStore.MediaColumns.DATA} LIKE '%.${escapeSql(it)}'" }})")
       }
     }
-    filter.folder?.let { conditions.add("${MediaStore.MediaColumns.RELATIVE_PATH} LIKE '${escapeSql(escapeLike(it))}%'") }
+    filter.folder?.let {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        conditions.add("${MediaStore.MediaColumns.RELATIVE_PATH} LIKE '${escapeSql(escapeLike(it))}%'")
+      } else {
+        val needle = "/" + it.trimStart('/')
+        conditions.add("${MediaStore.MediaColumns.DATA} LIKE '%${escapeSql(escapeLike(needle))}%'")
+      }
+    }
     filter.album?.let { conditions.add("${MediaStore.Audio.Media.ALBUM} = '${escapeSql(it)}'") }
     filter.artist?.let { conditions.add("${MediaStore.Audio.Media.ARTIST} = '${escapeSql(it)}'") }
     filter.minDuration?.let { conditions.add("${MediaStore.Audio.Media.DURATION} >= $it") }
@@ -136,7 +144,12 @@ class MediaStoreQueryBuilder {
     filter.maxSize?.let { conditions.add("${MediaStore.MediaColumns.SIZE} <= $it") }
     filter.startDate?.let { conditions.add("${MediaStore.MediaColumns.DATE_ADDED} >= $it") }
     filter.endDate?.let { conditions.add("${MediaStore.MediaColumns.DATE_ADDED} <= $it") }
-    filter.favoritesOnly?.let { if (it) conditions.add("${MediaStore.MediaColumns.IS_FAVORITE} = 1") }
+    filter.favoritesOnly?.let {
+      if (it) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) conditions.add("${MediaStore.MediaColumns.IS_FAVORITE} = 1")
+        else conditions.add("0")
+      }
+    }
     filter.minResolution?.let { conditions.add("(${MediaStore.Video.Media.WIDTH} * ${MediaStore.Video.Media.HEIGHT}) >= $it") }
     filter.maxResolution?.let { conditions.add("(${MediaStore.Video.Media.WIDTH} * ${MediaStore.Video.Media.HEIGHT}) <= $it") }
     // IS_TRASHED was added in API 30; older providers do not have the column.
@@ -169,7 +182,14 @@ class MediaStoreQueryBuilder {
       filter.maxSize?.let { conditions.add("${MediaStore.MediaColumns.SIZE} <= $it") }
       filter.startDate?.let { conditions.add("${MediaStore.MediaColumns.DATE_ADDED} >= $it") }
       filter.endDate?.let { conditions.add("${MediaStore.MediaColumns.DATE_ADDED} <= $it") }
-      filter.folder?.let { conditions.add("${MediaStore.MediaColumns.RELATIVE_PATH} LIKE '${escapeSql(escapeLike(it))}%'") }
+      filter.folder?.let {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          conditions.add("${MediaStore.MediaColumns.RELATIVE_PATH} LIKE '${escapeSql(escapeLike(it))}%'")
+        } else {
+          val needle = "/" + it.trimStart('/')
+          conditions.add("${MediaStore.MediaColumns.DATA} LIKE '%${escapeSql(escapeLike(needle))}%'")
+        }
+      }
       filter.extensions?.let { exts ->
         if (exts.isNotEmpty()) {
           conditions.add("(${exts.joinToString(" OR ") { "${MediaStore.MediaColumns.DATA} LIKE '%.${escapeSql(it)}'" }})")

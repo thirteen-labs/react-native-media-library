@@ -9,6 +9,7 @@ import com.obsidian_north.mediastore.metadata.MetadataService
 import com.obsidian_north.mediastore.models.*
 import com.obsidian_north.mediastore.utils.CursorUtils
 import com.obsidian_north.mediastore.utils.MimeUtils
+import java.io.File
 
 class MediaStoreRepository(private val context: Context) {
   private val contentResolver get() = context.contentResolver
@@ -84,22 +85,37 @@ class MediaStoreRepository(private val context: Context) {
   }
 
   fun getPathByUri(uriString: String): String? {
-    try {
+    return try {
       val uri = Uri.parse(uriString)
-      val mediaType = detectMediaTypeFromUri(uri)
+      if (uri.scheme == "file") return uri.path
+      if (uri.scheme == null) return if (File(uriString).exists()) uriString else null
+      if (uri.scheme != "content") return null
+      if (uri.authority?.startsWith("media") != true) return null
+
+      val segments = uri.pathSegments
+      if (segments.contains("albumart") || segments.contains("thumbnails")) return null
+      val id = uri.lastPathSegment ?: return null
+      if (id.isEmpty() || !id.all { it.isDigit() }) return null
+
       val projection = arrayOf(MediaStore.MediaColumns.DATA)
-      val cursor: Cursor? = when (mediaType) {
-        "audio" -> queryAudio(projection, "${MediaStore.Audio.Media._ID} = ?", null, null)
-        "video" -> queryVideo(projection, "${MediaStore.Video.Media._ID} = ?", null, null)
-        "image" -> queryImages(projection, "${MediaStore.Images.Media._ID} = ?", null, null)
-        "document" -> {
-          val docProjection = arrayOf(MediaStore.Files.FileColumns.DATA)
-          queryDocuments(docProjection, "${MediaStore.Files.FileColumns._ID} = ?", null, null)
-        }
+      val selection = "${MediaStore.MediaColumns._ID} = ?"
+      val args = arrayOf(id)
+      val cursor: Cursor? = when {
+        segments.contains("audio") -> queryAudio(projection, selection, args, null)
+        segments.contains("video") || segments.contains("videos") -> queryVideo(projection, selection, args, null)
+        segments.contains("image") || segments.contains("images") -> queryImages(projection, selection, args, null)
+        segments.contains("file") || segments.contains("files") || segments.contains("document") ||
+          segments.contains("documents") || segments.contains("downloads") -> queryDocuments(projection, selection, args, null)
         else -> null
       }
-      return cursor?.use { if (it.moveToFirst()) CursorUtils.getString(it, MediaStore.MediaColumns.DATA) else null }
-    } catch (e: Exception) { return null }
+      cursor?.use {
+        if (it.moveToFirst()) {
+          val path = CursorUtils.getString(it, MediaStore.MediaColumns.DATA)
+          return if (path.isNotEmpty()) path else null
+        }
+      }
+      null
+    } catch (e: Exception) { null }
   }
 
   private fun detectMediaTypeFromUri(uri: Uri): String {
